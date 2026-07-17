@@ -1,0 +1,116 @@
+# Scoring Configuration for Influencer Marketing System
+# All weights can be tuned without changing code.
+
+# Skill Score (KOL Skills Assessment Framework v2.0)
+skill_score:
+  dimensions:
+    content_creation:
+      weight: 0.30
+      description: "Professional review quality, visual quality, narrative ability"
+    data_performance:
+      weight: 0.25
+      description: "View count, engagement rate, virality"
+    audience_match:
+      weight: 0.15
+      description: "Overlap with brand target audience"
+    brand_fit:
+      weight: 0.15
+      description: "Alignment with brand tone and values"
+    cross_cultural:
+      weight: 0.15
+      description: "Multi-market coverage ability"
+
+  # Influence coefficient by follower tier
+  follower_coefficients:
+    nano:
+      range: "< 10,000"
+      coefficient: 0.5
+    micro:
+      range: "10,000 - 50,000"
+      coefficient: 0.7
+    mid:
+      range: "50,000 - 200,000"
+      coefficient: 0.9
+    macro:
+      range: "200,000 - 1,000,000"
+      coefficient: 1.1
+    mega:
+      range: "> 1,000,000"
+      coefficient: 1.3
+
+  grade_thresholds:
+    S:
+      min_score: 85
+      description: "Strategic partner, deep binding cooperation"
+    A:
+      min_score: 70
+      description: "Priority promotion, core execution layer"
+    B:
+      min_score: 55
+      description: "Conditional cooperation, product seeding test"
+    C:
+      min_score: 40
+      description: "Observation/reserve, small-scale product exchange"
+
+# Audience Match scoring
+audience_match:
+  # Weights for audience match dimensions
+  dimensions:
+    content_overlap:
+      weight: 0.35
+      description: "Content topic overlap with brand categories"
+    demographic_overlap:
+      weight: 0.25
+      description: "Estimated demographic alignment (age, gender, location)"
+    audience_intersection:
+      weight: 0.25
+      description: "Estimated follower overlap with existing brand KOLs"
+    language_market:
+      weight: 0.15
+      description: "Language and market match with target regions"
+
+# Content Quality scoring
+content_quality:
+  dimensions:
+    structure_completeness:
+      weight: 0.30
+      description: "Review structure, production quality"
+    seo_coverage:
+      weight: 0.25
+      description: "Keyword coverage, title optimization"
+    narrative_ability:
+      weight: 0.25
+      description: "Storytelling, viewer engagement signals"
+    visual_quality:
+      weight: 0.20
+      description: "Video/image production standard"
+
+# RFM-style Cooperation Potential scoring
+cooperation_potential:
+  dimensions:
+    recency:
+      weight: 0.25
+      description: "How recently the creator posted (last 30 days = 100, 90+ days = 0)"
+      decay_days: 30
+    frequency:
+      weight: 0.20
+      description: "Posting frequency per week (5+/week = 100, <1/week = 20)"
+    brand_fit:
+      weight: 0.30
+      description: "Brand-audience-creator alignment composite"
+    estimated_roi:
+      weight: 0.25
+      description: "Estimated ROI based on avg views, engagement, and cost proxy"
+
+# Industry benchmarks (smart cycling gear / helmet review category, YouTube)
+industry_benchmarks:
+  youtube:
+    avg_views_10k_100k_followers: 5000
+    avg_views_100k_plus_followers: 50000
+    avg_engagement_rate: 2.5
+    avg_monthly_post_frequency: 4
+    avg_retention_rate_10min_plus: 35
+  instagram:
+    avg_engagement_rate: 2.0
+  tiktok:
+    avg_engagement_rate: 5.0

@@ -1,0 +1,29 @@
+{
+  "_meta": {
+    "description": "Public template. Replace demo entries with your own approved competitor list.",
+    "version": "1.0"
+  },
+  "competitors": {
+    "demo_rival": {
+      "brand_name": "Demo Rival",
+      "tier": "direct",
+      "product_line": "demo_smart_helmet",
+      "focus": "Synthetic configuration for testing only",
+      "search_keywords": {
+        "en": ["smart bike helmet review", "commuter helmet comparison"],
+        "zh": []
+      },
+      "asins": [],
+      "website": "https://example.invalid/demo-rival",
+      "social": {
+        "instagram": "",
+        "youtube": "",
+        "tiktok": ""
+      }
+    }
+  },
+  "monitoring_scope": {
+    "data_sources": ["web_search", "reddit", "youtube"],
+    "note": "All collection is manually triggered and limited to public evidence."
+  }
+}

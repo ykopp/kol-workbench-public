@@ -1,0 +1,3 @@
+*.tsv whitespace=-trailing-space
+*.csv whitespace=-trailing-space
+*.md whitespace=-trailing-space

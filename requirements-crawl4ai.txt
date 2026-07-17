@@ -1,0 +1,3 @@
+-r requirements.txt
+crawl4ai>=0.4,<0.9
+lxml~=5.3

@@ -1,0 +1,14 @@
+# Core dashboard, analysis and free public-source workflow.
+streamlit>=1.52.2,<2
+pandas>=2.0,<3
+PyYAML>=6.0,<7
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+ddgs>=9,<10
+yt-dlp>=2024.1
+instaloader>=4.14,<5
+plotly>=5.18,<7
+Jinja2>=3.1,<4
+python-dotenv>=1.0,<2
+Pillow>=10,<13
+pytest>=8,<10

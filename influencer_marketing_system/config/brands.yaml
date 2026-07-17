@@ -1,0 +1,218 @@
+# Brand Configuration for Influencer Marketing System
+# Mirrors the 11 brands from existing build_module2 scripts.
+# Add custom brands below the "custom" section.
+
+brands:
+  - entity_id: lumos
+    brand: Lumos
+    role: lumos_baseline
+    competitor_type: core
+    primary_region: NORTH_AMERICA
+    notes: Baseline brand
+    website: https://ridelumos.com
+    youtube: https://www.youtube.com/@LumosHelmet
+    tiktok: ""
+    instagram: https://www.instagram.com/lumoshelmet
+    keywords:
+      - "Lumos smart helmet"
+      - "Lumos Ultra review"
+      - "Lumos Nyxel review"
+      - "Lumos bike helmet"
+      - "ridelumos"
+    competitor_brands:
+      - LIVALL
+      - Sena
+      - "UNIT 1"
+      - ABUS
+
+  - entity_id: livall
+    brand: LIVALL
+    role: competitor
+    competitor_type: core
+    primary_region: GLOBAL
+    notes: Smart helmet competitor
+    website: https://livall.com
+    youtube: https://www.youtube.com/@LivallOfficial
+    tiktok: ""
+    instagram: https://www.instagram.com/livallhelmets
+    keywords:
+      - LIVALL
+      - "Livall smart helmet review"
+      - "Livall PikaBoost"
+      - "Livall helmet"
+    competitor_brands:
+      - Lumos
+      - Sena
+      - "UNIT 1"
+
+  - entity_id: sena
+    brand: Sena
+    role: competitor
+    competitor_type: core
+    primary_region: GLOBAL
+    notes: Intercom + smart helmet competitor
+    website: https://www.sena.com
+    youtube: https://www.youtube.com/@SenaTechnologies
+    tiktok: ""
+    instagram: https://www.instagram.com/senaoutdoors
+    keywords:
+      - "Sena smart helmet"
+      - "Sena Phantom review"
+      - "Sena R1 EVO review"
+      - "Sena helmet cycling"
+    competitor_brands:
+      - Lumos
+      - LIVALL
+      - "UNIT 1"
+
+  - entity_id: unit1
+    brand: UNIT 1
+    role: competitor
+    competitor_type: core
+    primary_region: NORTH_AMERICA
+    notes: Urban smart helmet competitor
+    website: https://www.unit1gear.com
+    youtube: https://www.youtube.com/@unit1helmets
+    tiktok: https://www.tiktok.com/@unit1helmets
+    instagram: https://www.instagram.com/unit1gear
+    keywords:
+      - "Unit 1 helmet"
+      - "Unit 1 Aura review"
+      - "Unit 1 FARO review"
+      - "Unit 1 smart helmet"
+    competitor_brands:
+      - Lumos
+      - Sena
+      - LIVALL
+
+  - entity_id: thousand
+    brand: Thousand
+    role: competitor
+    competitor_type: core
+    primary_region: NORTH_AMERICA
+    notes: Lifestyle commuter helmet competitor
+    website: https://www.explorethousand.com
+    youtube: https://www.youtube.com/@explorethousand
+    tiktok: https://www.tiktok.com/@explorethousand
+    instagram: https://www.instagram.com/explorethousand
+    keywords:
+      - "Thousand helmet"
+      - "Thousand bike helmet review"
+      - "Thousand Heritage review"
+    competitor_brands:
+      - Lumos
+      - Bell
+
+  - entity_id: giro
+    brand: Giro
+    role: competitor
+    competitor_type: core
+    primary_region: GLOBAL
+    notes: Mainstream performance helmet competitor
+    website: https://www.giro.com
+    youtube: https://www.youtube.com/@GiroSportDesign
+    tiktok: ""
+    instagram: https://www.instagram.com/girocycling
+    keywords:
+      - "Giro helmet"
+      - "Giro MIPS review"
+      - "Giro Syntax review"
+    competitor_brands:
+      - Lumos
+      - Bell
+      - POC
+
+  - entity_id: bell
+    brand: Bell
+    role: competitor
+    competitor_type: core
+    primary_region: NORTH_AMERICA
+    notes: Mainstream helmet incumbent
+    website: https://www.bellhelmets.com
+    youtube: https://www.youtube.com/@BellHelmets
+    tiktok: ""
+    instagram: https://www.instagram.com/bellhelmets
+    keywords:
+      - "Bell helmet"
+      - "Bell bike helmet review"
+      - "Bell RS7 review"
+    competitor_brands:
+      - Lumos
+      - Giro
+      - POC
+
+  - entity_id: abus
+    brand: ABUS
+    role: competitor
+    competitor_type: core
+    primary_region: EUROPE
+    notes: Safety engineering incumbent
+    website: https://www.abus.com
+    youtube: https://www.youtube.com/@ABUS
+    tiktok: ""
+    instagram: https://www.instagram.com/abus_cycling
+    keywords:
+      - "ABUS helmet"
+      - "ABUS bike helmet review"
+      - "ABUS cycling"
+    competitor_brands:
+      - Lumos
+      - Lazer
+
+  - entity_id: poc
+    brand: POC
+    role: competitor
+    competitor_type: traditional
+    primary_region: EUROPE
+    notes: Premium traditional helmet competitor
+    website: https://pocsports.com
+    youtube: https://www.youtube.com/@POCsports
+    tiktok: ""
+    instagram: https://www.instagram.com/pocsports
+    keywords:
+      - "POC helmet"
+      - "POC Cytal review"
+      - "POC MIPS review"
+    competitor_brands:
+      - Lumos
+      - Giro
+      - Bell
+
+  - entity_id: smith
+    brand: Smith
+    role: competitor
+    competitor_type: traditional
+    primary_region: NORTH_AMERICA
+    notes: Premium traditional helmet competitor
+    website: https://www.smithoptics.com
+    youtube: https://www.youtube.com/@smithoptics
+    tiktok: ""
+    instagram: https://www.instagram.com/smithoptics
+    keywords:
+      - "Smith helmet"
+      - "Smith bike helmet review"
+      - "Smith Optics helmet"
+    competitor_brands:
+      - Lumos
+      - Giro
+
+  - entity_id: lazer
+    brand: Lazer
+    role: competitor
+    competitor_type: traditional
+    primary_region: EUROPE
+    notes: Traditional cycling helmet competitor
+    website: https://www.lazersport.com
+    youtube: https://www.youtube.com/@LazerSport
+    tiktok: ""
+    instagram: https://www.instagram.com/lazersport
+    keywords:
+      - "Lazer helmet"
+      - "Lazer VeloVox review"
+      - "Lazer cycling helmet"
+    competitor_brands:
+      - Lumos
+      - ABUS
+
+# Custom brands can be added below
+custom_brands: []

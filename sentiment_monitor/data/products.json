@@ -1,0 +1,19 @@
+{
+  "version": "1.0",
+  "default_markets": ["US", "CA"],
+  "products": [
+    {
+      "id": "demo_smart_helmet",
+      "display_name": "Demo Smart Helmet",
+      "lifecycle": "demo",
+      "kind": "helmet",
+      "aliases": ["demo smart helmet"],
+      "search_terms": {
+        "en": ["smart bike helmet review", "commuter cycling safety"],
+        "de": [],
+        "fr": [],
+        "nl": []
+      }
+    }
+  ]
+}

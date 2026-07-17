@@ -1,0 +1,110 @@
+# Platform Configuration for Influencer Marketing System
+# Each platform defines collection strategy, rate limits, and auth requirements.
+
+platforms:
+  youtube:
+    key: youtube
+    name: YouTube
+    base_url: https://www.youtube.com
+    content_url_pattern: "@{handle}/videos"
+    enabled: true
+    rate_limit_rps: 0.5
+    requires_browser: true
+    requires_auth: false
+    collection_methods:
+      - scrapling_dynamic  # Browser-based metric collection
+      - yt_dlp_search  # yt-dlp flat playlists for KOL discovery
+      - html_parse  # Inline JSON extraction from page HTML
+    metrics_available:
+      - subscribers
+      - video_count
+      - view_count
+      - like_count
+      - comment_count
+      - publish_date
+      - video_duration
+
+  instagram:
+    key: instagram
+    name: Instagram
+    base_url: https://www.instagram.com
+    content_url_pattern: "{handle}/"
+    enabled: true
+    rate_limit_rps: 0.3
+    requires_browser: false
+    requires_auth: false
+    collection_methods:
+      - public_web_search
+      - search_results_import
+      - firecrawl_optional
+      - instaloader_optional
+    metrics_available:
+      - followers
+      - post_count
+      - like_count
+      - comment_count
+      - video_view_count
+      - publish_date
+    notes: >
+      Free discovery covers publicly indexed pages, not Instagram's complete
+      internal index. Profile metrics require a separate approved enrichment path.
+
+  tiktok:
+    key: tiktok
+    name: TikTok
+    base_url: https://www.tiktok.com
+    content_url_pattern: "@{handle}/"
+    enabled: true
+    rate_limit_rps: 0.3
+    requires_browser: false
+    requires_auth: false
+    collection_methods:
+      - public_web_search
+      - search_results_import
+      - firecrawl_optional
+    metrics_available:
+      - followers
+      - play_count
+      - digg_count
+      - comment_count
+      - share_count
+      - publish_date
+    notes: >
+      Free discovery covers publicly indexed TikTok pages and records evidence
+      provenance. It is not TikTok's complete internal search index and does not
+      guarantee follower or post metrics.
+
+  reddit:
+    key: reddit
+    name: Reddit
+    base_url: https://www.reddit.com
+    content_url_pattern: ""
+    enabled: true
+    rate_limit_rps: 0.5
+    requires_browser: false
+    requires_auth: true  # OAuth required for API access
+    collection_methods:
+      - reddit_api  # PRAW-based OAuth API
+      - web_search  # Google News RSS for mentions
+    metrics_available:
+      - upvotes
+      - comment_count
+      - subreddit_subscribers
+      - publish_date
+
+  twitter_x:
+    key: twitter_x
+    name: X (Twitter)
+    base_url: https://x.com
+    content_url_pattern: ""
+    enabled: false  # Disabled by default - requires API key
+    rate_limit_rps: 0.2
+    requires_browser: false
+    requires_auth: true
+    collection_methods:
+      - rss_proxy
+    metrics_available:
+      - followers
+      - like_count
+      - retweet_count
+      - reply_count

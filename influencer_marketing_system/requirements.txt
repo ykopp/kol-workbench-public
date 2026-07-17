@@ -1,0 +1,2 @@
+# Compatibility entrypoint. Install the repository-level dependency set.
+-r ../requirements.txt
