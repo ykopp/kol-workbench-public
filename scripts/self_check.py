@@ -7,11 +7,11 @@ import json
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache"}
 TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".jsonl", ".tsv", ".csv", ".yaml", ".yml", ".sh"}
 FORBIDDEN_TEXT = (
     "/" + "Users" + "/",
@@ -23,12 +23,13 @@ FORBIDDEN_TEXT = (
 
 
 def repository_files() -> list[Path]:
-    files = []
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
-            continue
-        files.append(path)
-    return files
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    )
+    return [ROOT / item.decode("utf-8") for item in result.stdout.split(b"\0") if item]
 
 
 def check_privacy() -> None:
@@ -102,11 +103,55 @@ def run(label: str, command: list[str]) -> None:
     print(f"[ok] {label}")
 
 
+def check_simulated_shortlist() -> None:
+    """Exercise the production parser/export path without network or real data."""
+    with tempfile.TemporaryDirectory(prefix="lumos-kol-self-check-") as temp_dir:
+        root = Path(temp_dir)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "influencer_marketing_system.scripts.team_quickstart",
+                "--platform",
+                "instagram",
+                "--market",
+                "North America",
+                "--topic",
+                "smart bike helmet, urban cycling",
+                "--max-results",
+                "10",
+                "--max-queries",
+                "4",
+                "--data-root",
+                str(root / "data"),
+                "--output-dir",
+                str(root / "exports"),
+                "--simulate",
+                "--no-persist",
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(result.stdout)
+        rows = payload.get("rows", [])
+        if len(rows) != 10:
+            raise SystemExit(f"Simulation shortlist expected 10 rows, found {len(rows)}")
+        for key in ("csv_path", "tsv_path", "diagnostics_path"):
+            if not Path(payload.get(key, "")).is_file():
+                raise SystemExit(f"Simulation shortlist did not create {key}")
+        if (root / "data" / "processed" / "discovery_candidates.tsv").exists():
+            raise SystemExit("Simulation shortlist unexpectedly modified the discovery pool")
+    print("[ok] simulated KOL shortlist: 10 rows")
+
+
 def main() -> int:
     ensure_demo_data()
     ensure_candidate_db()
     check_privacy()
     run("compile", [sys.executable, "-m", "compileall", "-q", "influencer_marketing_system", "sentiment_monitor/scripts"])
+    check_simulated_shortlist()
     run(
         "data health",
         [

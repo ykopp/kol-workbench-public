@@ -7,6 +7,7 @@ from influencer_marketing_system.layer1_collection.sources.instagram_free_enrich
 from influencer_marketing_system.layer1_collection.sources.instagram_session_enrichment import InstagramSessionEnrichmentSource
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import LiveWebKOLDiscoverySource
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_instagram_search_queries
+from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_social_search_queries
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_tiktok_search_queries
 from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery import SkillKOLDiscoverySource
 from influencer_marketing_system.scripts.discover_kol_candidates import main as discovery_cli_main
@@ -40,6 +41,36 @@ def test_skill_discovery_extracts_instagram_handles_and_excludes_official_accoun
     assert [p.handle for p in profiles] == ["cityrider"]
     assert profiles[0].profile_url == "https://www.instagram.com/cityrider/"
     assert profiles[0].source == "skill_kol_discovery:search_hits.csv"
+
+
+def test_skill_discovery_excludes_obvious_official_and_store_handles(tmp_path):
+    source = SkillKOLDiscoverySource(kol_pr_dir=tmp_path)
+    profiles = LiveWebKOLDiscoverySource(evidence_parser=source).discover_profiles_from_results(
+        [
+            {
+                "title": "Helmet review by @real_city_rider",
+                "snippet": "Urban cycling creator",
+                "url": "https://www.instagram.com/real_city_rider/",
+                "query": "helmet review",
+            },
+            {
+                "title": "Official helmet page",
+                "snippet": "Helmet review",
+                "url": "https://www.instagram.com/examplehelmets_official/",
+                "query": "helmet review",
+            },
+            {
+                "title": "Moto store",
+                "snippet": "Helmet review",
+                "url": "https://www.instagram.com/reisemotostore_bengaluru/",
+                "query": "helmet review",
+            },
+        ],
+        platform="instagram",
+        relevance_terms=["helmet review"],
+    )
+
+    assert [profile.handle for profile in profiles] == ["real_city_rider"]
 
 
 def test_brand_master_expands_combined_youtube_instagram_platforms(tmp_path):
@@ -165,6 +196,78 @@ def test_live_web_discovery_imports_search_result_rows(tmp_path):
     assert [p.handle for p in profiles] == ["citycommuterdaily"]
     assert profiles[0].source == "search_results_file"
     assert profiles[0].market == "North America"
+
+
+def test_live_web_discovery_filters_results_by_page_evidence_not_query_text(tmp_path):
+    kol_pr = tmp_path / "KOL_PR"
+    kol_pr.mkdir()
+    source = LiveWebKOLDiscoverySource(evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=kol_pr))
+
+    profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "Generic lifestyle post",
+                "snippet": "Daily routine and wellness content.",
+                "url": "https://www.tiktok.com/@unrelated/video/1001",
+                "query": "urban cycling creator",
+            },
+            {
+                "title": "Bike workout routine",
+                "snippet": "Indoor fitness training.",
+                "url": "https://www.tiktok.com/@partialmatch/video/1003",
+                "query": "bike commuter creator",
+            },
+            {
+                "title": "Urban cycling commute review",
+                "snippet": "Bike safety and helmet test in Toronto.",
+                "url": "https://www.tiktok.com/@cityrider/video/1002",
+                "query": "urban cycling creator",
+            },
+        ],
+        platform="tiktok",
+        market="North America",
+        relevance_terms=["urban cycling", "helmet review"],
+    )
+
+    assert [profile.handle for profile in profiles] == ["cityrider"]
+    assert profiles[0].market == "North America"
+
+
+def test_live_web_target_market_remains_needs_review_without_page_evidence(tmp_path):
+    kol_pr = tmp_path / "KOL_PR"
+    kol_pr.mkdir()
+    source = LiveWebKOLDiscoverySource(evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=kol_pr))
+
+    profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "Urban cycling commute review",
+                "snippet": "Bike safety and helmet test.",
+                "url": "https://www.tiktok.com/@cityrider/video/1002",
+                "query": "North America urban cycling creator",
+            }
+        ],
+        platform="tiktok",
+        market="North America",
+        relevance_terms=["urban cycling"],
+    )
+
+    assert profiles[0].market == "North America / Needs Review"
+
+    canada_profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "Urban cycling commute review",
+                "snippet": "Bike safety and helmet test.",
+                "url": "https://www.tiktok.com/@cityrider/video/1002",
+                "query": "Canada urban cycling creator",
+            }
+        ],
+        platform="tiktok",
+        market="Canada",
+        relevance_terms=["urban cycling"],
+    )
+    assert canada_profiles[0].market == "Canada / Needs Review"
 
 
 def test_firecrawl_discovery_parses_search_payload_without_sdk(tmp_path):
@@ -413,6 +516,21 @@ def test_instagram_query_builder_covers_category_scene_competitor_and_market():
     assert any("site:instagram.com/reel" in q and "car free commute" in q for q in queries)
     assert any('"Lumos helmet"' in q for q in queries)
     assert any('"USA"' in q or '"Canada"' in q for q in queries)
+
+
+def test_social_query_builder_allows_optional_query_pools_to_be_disabled():
+    queries = build_social_search_queries(
+        platform="instagram",
+        market="North America",
+        category_terms=["cargo bike"],
+        scene_terms=[],
+        competitor_terms=[],
+        max_queries=50,
+    )
+
+    assert len(queries) == 3
+    assert all("cargo bike" in query for query in queries)
+    assert not any("Lumos helmet" in query for query in queries)
 
 
 def test_tiktok_query_builder_targets_public_creator_pages():

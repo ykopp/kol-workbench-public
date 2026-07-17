@@ -125,9 +125,9 @@ def build_social_search_queries(
     domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
     if not domain:
         raise ValueError(f"unsupported public-web platform: {platform}")
-    category_terms = category_terms or list(DEFAULT_CATEGORY_TERMS)
-    scene_terms = scene_terms or list(DEFAULT_SCENE_TERMS)
-    competitor_terms = competitor_terms or list(DEFAULT_COMPETITOR_TERMS)
+    category_terms = list(DEFAULT_CATEGORY_TERMS) if category_terms is None else category_terms
+    scene_terms = list(DEFAULT_SCENE_TERMS) if scene_terms is None else scene_terms
+    competitor_terms = list(DEFAULT_COMPETITOR_TERMS) if competitor_terms is None else competitor_terms
     market_key = (market or "global").lower()
     market_terms = DEFAULT_MARKET_TERMS.get(market_key, DEFAULT_MARKET_TERMS["global"])
 
@@ -171,6 +171,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.timeout_sec = timeout_sec
         self.use_ddgs = fetcher is None if use_ddgs is None else use_ddgs
         self.last_query_diagnostics: list[dict[str, Any]] = []
+        self.last_evidence_links: dict[str, list[str]] = {}
 
     def search(
         self,
@@ -203,6 +204,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         market: str = "Global",
         queries: Optional[list[str]] = None,
         max_results: int = 40,
+        relevance_terms: Optional[list[str]] = None,
     ) -> list[CreatorProfile]:
         platform = platform.lower()
         if platform not in SUPPORTED_PUBLIC_WEB_PLATFORMS:
@@ -212,6 +214,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         evidence_by_key: dict[str, list[DiscoveryEvidence]] = {}
         query_keys_by_index: dict[int, set[str]] = {}
         self.last_query_diagnostics = []
+        self.last_evidence_links = {}
 
         for index, query in enumerate(queries, start=1):
             query_diag: dict[str, Any] = {
@@ -227,7 +230,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 try:
                     search_html = self.fetcher(query)
                 except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    print(f"[L1]   Live web search failed for {query!r}: {exc}")
+                    print(f"[L1]   Live web search failed for {query!r}: {exc}", file=sys.stderr)
                     query_diag["status"] = "error"
                     query_diag["error"] = str(exc)[:180]
                     self.last_query_diagnostics.append(query_diag)
@@ -235,14 +238,16 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 results = self._parse_search_html(search_html, platform=platform)
             query_diag["search_result_count"] = len(results)
             for result in results:
-                text = f"{result['title']} {result['snippet']} {result['url']} {query}"
+                if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
+                    continue
+                text = f"{result['title']} {result['snippet']} {result['url']}"
                 evidence = self.evidence_parser._evidence_from_text(
                     text=text,
                     platform=platform,
                     source_file=f"duckduckgo:{query}",
                     title=result["title"],
                     evidence_url=result["url"],
-                    market=market,
+                    market="",
                     relationship_type="live_web_search",
                     confidence=0.50,
                     observed_or_inferred="Inferred",
@@ -262,6 +267,9 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             if not profile:
                 continue
             viable_keys.add(key)
+            self.last_evidence_links[profile.creator_id] = list(
+                dict.fromkeys(row.evidence_url for row in rows if row.evidence_url)
+            )
             profile.source = "live_web_search"
             profile.confidence = 0.62 if profile.profile_url else min(profile.confidence, 0.58)
             if profile.bio:
@@ -283,12 +291,16 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         market: str = "Global",
         source_label: str = "search_results_file",
         max_results: int = 100,
+        relevance_terms: Optional[list[str]] = None,
     ) -> list[CreatorProfile]:
         evidence_by_key: dict[str, list[DiscoveryEvidence]] = {}
+        self.last_evidence_links = {}
         for result in results:
+            if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
+                continue
             text = (
                 f"{result.get('title', '')} {result.get('snippet', '')} "
-                f"{result.get('url', '')} {result.get('query', '')}"
+                f"{result.get('url', '')}"
             )
             evidence = self.evidence_parser._evidence_from_text(
                 text=text,
@@ -296,7 +308,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 source_file=source_label,
                 title=result.get("title", ""),
                 evidence_url=result.get("url", ""),
-                market=market,
+                market="",
                 relationship_type="search_results_file",
                 confidence=0.54,
                 observed_or_inferred="Inferred",
@@ -309,11 +321,31 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         for key, rows in evidence_by_key.items():
             profile = self.evidence_parser._merge_evidence(key, rows, target_market=market)
             if profile:
+                self.last_evidence_links[profile.creator_id] = list(
+                    dict.fromkeys(row.evidence_url for row in rows if row.evidence_url)
+                )
                 profile.source = source_label
                 profile.confidence = max(profile.confidence, 0.60 if profile.profile_url else profile.confidence)
                 profiles.append(profile)
         profiles.sort(key=lambda p: (p.confidence, bool(p.profile_url), p.name), reverse=True)
         return profiles[:max_results]
+
+    def _matches_relevance_terms(self, result: dict[str, str], terms: list[str]) -> bool:
+        """Require topic evidence in the result itself, not only in its search query."""
+        text = f"{result.get('title', '')} {result.get('snippet', '')} {result.get('url', '')}".lower()
+        for term in terms:
+            normalized = re.sub(r"\s+", " ", str(term or "").strip().lower())
+            if normalized and normalized in text:
+                return True
+            tokens = [
+                token
+                for token in re.findall(r"[a-z0-9]+", normalized)
+                if len(token) >= 4 and token not in {"review", "creator", "best", "with"}
+            ]
+            matched_tokens = sum(1 for token in tokens if token in text)
+            if tokens and matched_tokens >= min(2, len(tokens)):
+                return True
+        return False
 
     def _search_with_ddgs(
         self,
@@ -340,7 +372,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                         continue
                     rows.append({"url": url, "title": title, "snippet": snippet})
         except Exception as exc:
-            print(f"[L1]   ddgs search failed for {query!r}: {exc}")
+            print(f"[L1]   ddgs search failed for {query!r}: {exc}", file=sys.stderr)
             return []
         return rows
 

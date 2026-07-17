@@ -1642,6 +1642,30 @@ def run_skill_powered_discovery(
         return f"Error: {e}"
 
 
+def execute_team_quick_search(
+    platform: str,
+    market: str,
+    topic: str,
+    max_results: int = 20,
+    max_queries: int = 6,
+    simulate: bool = False,
+) -> dict:
+    """Run the bounded free-search workflow used by the team-facing page."""
+    from influencer_marketing_system.scripts.team_quickstart import run_team_quick_search
+
+    return run_team_quick_search(
+        platform=platform,
+        market=market,
+        topic=topic,
+        max_results=max_results,
+        max_queries=max_queries,
+        data_root=_DATA_DIR,
+        output_dir=_REPORTS_DIR / "team_shortlists",
+        simulate=simulate,
+        persist_candidates=not simulate,
+    ).to_dict()
+
+
 _SOCIAL_SOURCE_LABELS = {
     "youtube": "YouTube",
     "reddit": "Reddit",
@@ -2033,6 +2057,7 @@ def main():
     layer = st.sidebar.radio(
         "Navigation",
         [
+            "Find KOLs",
             "Overview",
             "Historical Library",
             "Discover New KOLs",
@@ -2045,7 +2070,9 @@ def main():
         ],
     )
 
-    if layer.startswith("Overview"):
+    if layer.startswith("Find"):
+        render_find_kols()
+    elif layer.startswith("Overview"):
         render_overview()
     elif layer.startswith("Historical"):
         render_historical_library()
@@ -2427,6 +2454,125 @@ def render_historical_library():
     )
 
 
+def render_find_kols():
+    page_header(
+        "Find KOLs",
+        "Generate a review-ready Instagram or TikTok shortlist from public web evidence.",
+        "Free search",
+    )
+
+    with st.form("team_quick_search_form"):
+        c1, c2 = st.columns(2)
+        with c1:
+            platform_label = st.selectbox("Platform", ["Instagram", "TikTok"])
+            market = st.selectbox(
+                "Market",
+                ["North America", "United States", "Canada", "Europe", "United Kingdom", "Global"],
+            )
+        with c2:
+            topic = st.text_input(
+                "Product or creator topics",
+                value="smart bike helmet, urban cycling, e-bike safety",
+            )
+            max_results = st.select_slider("Shortlist size", options=[10, 20, 30, 50], value=20)
+        with st.expander("Search depth", expanded=False):
+            max_queries = st.select_slider("Public search queries", options=[4, 6, 8, 10, 12], value=6)
+        action_col, demo_col = st.columns([2, 1])
+        with action_col:
+            run_search = st.form_submit_button("Find KOLs", type="primary", use_container_width=True)
+        with demo_col:
+            run_demo = st.form_submit_button("Offline demo", use_container_width=True)
+
+    if run_search or run_demo:
+        with st.spinner("Searching and checking public evidence..." if run_search else "Generating simulation shortlist..."):
+            try:
+                result = execute_team_quick_search(
+                    platform=platform_label.lower(),
+                    market=market,
+                    topic=topic,
+                    max_results=int(max_results),
+                    max_queries=int(max_queries),
+                    simulate=run_demo,
+                )
+            except Exception as exc:
+                st.error(f"Search failed: {str(exc)[:300]}")
+            else:
+                st.session_state["team_quick_search_result"] = result
+
+    result = st.session_state.get("team_quick_search_result")
+    if not result:
+        return
+
+    rows = result.get("rows", [])
+    is_demo = result.get("source_mode") == "offline_simulation"
+    evidence_count = sum(1 for row in rows if row.get("evidence_type") == "content")
+    metrics_pending = sum(1 for row in rows if row.get("data_status") != "profile_metrics_available")
+    mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
+    metric_grid(
+        [
+            ("Candidates", str(len(rows)), "Unique creator profiles"),
+            ("Content evidence", str(evidence_count), "Rows with a specific post link"),
+            ("Metrics pending", str(metrics_pending), "Profiles needing follower review"),
+            ("Source", mode_label, "No paid API required"),
+        ]
+    )
+
+    if is_demo:
+        st.warning("Simulation only: all accounts are synthetic and were not added to the candidate pool.")
+    elif not rows:
+        st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
+    else:
+        st.info("Public-web candidates require evidence, audience, and follower verification before outreach.")
+
+    if rows:
+        frame = pd.DataFrame(rows)
+        visible_columns = [
+            "name",
+            "handle",
+            "platform",
+            "market",
+            "profile_url",
+            "evidence_url",
+            "evidence_type",
+            "followers",
+            "confidence",
+            "content_categories",
+            "data_status",
+        ]
+        st.dataframe(
+            frame[[column for column in visible_columns if column in frame.columns]],
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "profile_url": st.column_config.LinkColumn("Profile", display_text="Open"),
+                "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
+                "confidence": st.column_config.NumberColumn("Confidence", format="%.2f"),
+            },
+        )
+
+        download_columns = st.columns(2)
+        for column, key, label, mime in (
+            (download_columns[0], "csv_path", "Download CSV", "text/csv"),
+            (download_columns[1], "tsv_path", "Download TSV", "text/tab-separated-values"),
+        ):
+            path = Path(result.get(key, ""))
+            payload = path.read_bytes() if path.is_file() else b""
+            column.download_button(
+                label,
+                data=payload,
+                file_name=path.name or f"kol_shortlist.{key[:3]}",
+                mime=mime,
+                disabled=not bool(payload),
+                use_container_width=True,
+            )
+
+    warnings = result.get("warnings", [])
+    if warnings and not is_demo:
+        with st.expander("Search notes", expanded=False):
+            for warning in warnings:
+                st.write(warning)
+
+
 def render_discover_new_kols():
     page_header(
         "Discover New KOLs",
@@ -2440,7 +2586,7 @@ def render_discover_new_kols():
         )
         c1, c2, c3 = st.columns(3)
         with c1:
-            skill_platform = st.selectbox("平台 / Platform", ["instagram", "youtube", "tiktok"], index=0)
+            skill_platform = st.selectbox("平台 / Platform", ["instagram", "tiktok"], index=0)
             skill_market = st.text_input("市场 / Market", value="North America")
         with c2:
             skill_max_results = st.number_input("结果上限 / Max results", min_value=5, max_value=300, value=50, step=5)

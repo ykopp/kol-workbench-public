@@ -4,9 +4,16 @@
 
 公开仓库：<https://github.com/ykopp/lumos-kol-workbench-public>
 
-## 5 分钟启动
+## 一键启动
 
-需要 Python 3.11 或更高版本。Mac 用户首次使用可以双击 `bootstrap.command`，安装完成后双击 `start.command`。浏览器通常会打开 <http://localhost:8501>。
+需要 Python 3.11 或更高版本，不需要 API，也不需要登录 Instagram/TikTok 浏览器账号。
+
+- macOS：双击 `launch.command`。
+- Windows：双击 `launch_windows.bat`。
+
+首次运行会在仓库内安装独立环境并生成虚构演示数据；以后再次双击会直接启动，只有依赖清单变化时才会重新安装。浏览器通常会打开 <http://localhost:8501>。
+
+进入首页 `Find KOLs`，选择平台、市场并填写产品或创作者主题，点击 `Find KOLs` 即可。默认只运行免费公开网页搜索，同一搜索条件会缓存 24 小时，避免重复查询。`Offline demo` 会完整生成可下载名单，但所有账号均为虚构对象，也不会写入真实候选库。
 
 也可以使用命令行：
 
@@ -25,6 +32,7 @@ streamlit run influencer_marketing_system/app.py
 
 ## 主要能力
 
+- `Find KOLs`：零 API 快速生成 Instagram/TikTok 候选名单并下载 CSV/TSV。
 - `Historical Library`：管理经审核的 KOL 资料与来源。
 - `Discover New KOLs`：从历史 skill 产物、公开网页搜索或 CSV/TSV 导入中发现候选。
 - `L1 Collection`：采集并整理 YouTube、Instagram、TikTok、Reddit 候选和证据。
@@ -38,10 +46,11 @@ streamlit run influencer_marketing_system/app.py
 
 系统现已支持 TikTok 和 Instagram 的公开网页候选发现：
 
-1. 默认使用免费的 `ddgs` 与公开搜索结果页，生成多组品类、场景、竞品和地区查询。
+1. 首页默认使用免费的 `ddgs` 与公开搜索结果页；只运行用户填写的主题和市场词，默认最多 6 条查询。
 2. 可导入浏览器或其他搜索工具导出的 `title,snippet,url,query` CSV/TSV。
 3. 可选使用用户自己的 Firecrawl 云端密钥，或自己部署的 Firecrawl 服务。
 4. 每次运行保存搜索词、每条查询命中数、候选示例、来源和数据质量摘要。
+5. 相同首页搜索缓存 24 小时，减少重复访问和免费搜索限流。
 
 这项能力覆盖“公开网页可检索到的 TikTok/Instagram 证据”，不等同于平台官方站内完整索引。平台未公开、需要登录、受地区限制或未被搜索引擎收录的账号可能无法发现；粉丝量、受众地域和内容表现仍需人工或合规数据源复核。
 
@@ -66,7 +75,7 @@ python -m influencer_marketing_system \
 
 ## 配置自己的凭据
 
-基础页面和免费公开网页搜索不需要 API。需要增强数据时执行：
+基础页面、首页候选搜索和离线演示都不需要 API，也不使用浏览器登录状态。只有在团队决定启用增强来源时才需要执行：
 
 ```bash
 cp .env.example .env
@@ -79,6 +88,8 @@ cp .env.example .env
 - `FIRECRAWL_API_URL`：连接自己的 Firecrawl 自托管实例。
 - `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`：可选 Reddit OAuth。
 - `LAST30DAYS_SCRIPT` / `LAST30DAYS_PYTHON`：可选本机 last30days 适配器。
+
+这些变量都是可选增强项，不填写不会影响首页找 KOL、下载名单或查看演示数据。Instagram 登录态只用于高级 L1 指标补充，与 API 配置不是同一件事；默认团队流程两者都不需要。
 
 `.env`、数据库、浏览器状态、运行结果、KOL 导出和报告默认被 Git 忽略。不要把 API key、token、cookie、个人浏览器 profile、真实联系方式或本机绝对路径提交到仓库。
 
@@ -101,9 +112,18 @@ python sentiment_monitor/scripts/run_pipeline.py weekly --days 7 --web-source au
 离线验证流程：
 
 ```bash
+python -m influencer_marketing_system.scripts.team_quickstart \
+  --platform instagram \
+  --market "North America" \
+  --topic "smart bike helmet, urban cycling" \
+  --max-results 10 \
+  --simulate \
+  --no-persist
 python sentiment_monitor/scripts/run_pipeline.py weekly --days 7 --web-source none
 python scripts/self_check.py
 ```
+
+模拟命令仍会经过正式的搜索结果解析、账号提取、去重、证据绑定和 CSV/TSV 导出，只跳过网络访问。成功后终端会显示名单文件位置。
 
 更详细的参数和数据契约见 [RUNBOOK](influencer_marketing_system/RUNBOOK.md)。
 

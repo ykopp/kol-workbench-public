@@ -99,6 +99,28 @@ NORTH_AMERICA_HINTS = {
     "montreal",
 }
 
+UNITED_KINGDOM_HINTS = {
+    "united kingdom",
+    "u.k.",
+    "london",
+    "manchester",
+    "birmingham",
+    "glasgow",
+}
+
+EUROPE_HINTS = {
+    "europe",
+    "european",
+    "germany",
+    "france",
+    "italy",
+    "spain",
+    "netherlands",
+    "amsterdam",
+    "berlin",
+    "paris",
+}
+
 CATEGORY_KEYWORDS = (
     "bike",
     "bicycle",
@@ -372,8 +394,8 @@ class SkillKOLDiscoverySource(BaseDataSource):
         categories = sorted({c for r in rows for c in r.categories})
         brands = sorted({b for r in rows for b in r.brands})
         market = best.market or target_market
-        if target_market and target_market.lower() == "north america" and best.market == "Global":
-            market = "North America / Needs Review"
+        if target_market and target_market.lower() != "global" and best.market in {"", "Global"}:
+            market = f"{target_market} / Needs Review"
         confidence = min(0.95, max(r.confidence for r in rows) + min(len(rows), 5) * 0.03)
         if not best.profile_url:
             confidence = min(confidence, 0.58)
@@ -434,7 +456,8 @@ class SkillKOLDiscoverySource(BaseDataSource):
     def _is_official(self, evidence: DiscoveryEvidence) -> bool:
         handle = evidence.handle.lower().lstrip("@")
         name = evidence.creator_name.lower().strip("@")
-        return handle in self.excluded_handles or name in self.excluded_handles
+        obvious_business_handle = bool(re.search(r"(?:official|store|shop)(?:$|[._-])", handle))
+        return handle in self.excluded_handles or name in self.excluded_handles or obvious_business_handle
 
     def _load_official_handles(self) -> set[str]:
         path = self.kol_pr_dir / "account_map.csv"
@@ -491,6 +514,10 @@ class SkillKOLDiscoverySource(BaseDataSource):
         low = text.lower()
         if any(hint in low for hint in NORTH_AMERICA_HINTS):
             return "North America"
+        if any(hint in low for hint in UNITED_KINGDOM_HINTS):
+            return "United Kingdom"
+        if any(hint in low for hint in EUROPE_HINTS):
+            return "Europe"
         return "Global"
 
     def _name_from_title(self, title: str) -> str:

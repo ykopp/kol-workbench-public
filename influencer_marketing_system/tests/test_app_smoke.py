@@ -26,6 +26,7 @@ def test_app_imports_and_exposes_core_loaders():
     assert callable(app.format_status_history_rows)
     assert callable(app.with_objective_score_columns)
     assert callable(app.run_skill_powered_discovery)
+    assert callable(app.execute_team_quick_search)
     assert callable(app.l3_recommendation_readiness)
     assert callable(app.l3_recommendation_readiness_detail)
     assert callable(app.with_l3_readiness_columns)
@@ -706,6 +707,7 @@ def test_l3_data_quality_warnings_normalizes_pipeline_warnings():
 def test_streamlit_pages_render_without_exceptions():
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     for page in [
+        "Find KOLs",
         "Overview",
         "Historical Library",
         "Discover New KOLs",
@@ -717,7 +719,7 @@ def test_streamlit_pages_render_without_exceptions():
     ]:
         at = AppTest.from_file(str(app_path), default_timeout=20)
         at.run()
-        if page != "Overview":
+        if page != "Find KOLs":
             at.sidebar.radio[0].set_value(page)
             at.run()
         assert not at.exception, f"{page} raised Streamlit exceptions: {at.exception}"
