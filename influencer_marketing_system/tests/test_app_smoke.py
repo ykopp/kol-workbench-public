@@ -723,3 +723,31 @@ def test_streamlit_pages_render_without_exceptions():
             at.sidebar.radio[0].set_value(page)
             at.run()
         assert not at.exception, f"{page} raised Streamlit exceptions: {at.exception}"
+
+
+def test_find_kols_platform_selector_includes_youtube():
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+
+    platform = next(widget for widget in at.selectbox if widget.label == "Platform")
+    assert platform.options == ["YouTube", "Instagram", "TikTok"]
+    assert platform.value == "YouTube"
+
+
+def test_find_kols_youtube_offline_demo_renders_shortlist():
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+
+    demo_button = next(widget for widget in at.button if widget.label == "Offline demo")
+    demo_button.click()
+    at.run()
+
+    assert not at.exception
+    shortlist = at.dataframe[0].value
+    assert len(shortlist) == 20
+    assert set(shortlist["platform"]) == {"youtube"}
+    assert all(shortlist["profile_url"].str.startswith("https://www.youtube.com/@"))
+    assert any("Simulation only" in warning.value for warning in at.warning)
+    assert len(at.get("download_button")) == 2

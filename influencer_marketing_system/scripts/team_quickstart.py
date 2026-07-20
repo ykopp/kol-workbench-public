@@ -23,9 +23,10 @@ from influencer_marketing_system.layer1_collection.sources.live_web_kol_discover
     SUPPORTED_PUBLIC_WEB_PLATFORMS,
 )
 from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery import SkillKOLDiscoverySource
+from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 from influencer_marketing_system.shared.data_store import DataStore
 from influencer_marketing_system.shared.models import CreatorProfile
-from influencer_marketing_system.shared.utils import write_json
+from influencer_marketing_system.shared.utils import extract_handle, normalize_url, write_json
 
 
 DEFAULT_DATA_ROOT = _ROOT / "influencer_marketing_system" / "data"
@@ -87,11 +88,29 @@ def build_team_search_queries(
 ) -> list[str]:
     """Build only topic and market queries, omitting unrelated default pools."""
     platform = platform.strip().lower()
-    domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
-    if not domain:
-        raise ValueError("platform must be instagram or tiktok")
     terms = parse_topic_terms(topic)
     market_term = (market or "Global").strip()
+    if platform == "youtube":
+        market_hints = {
+            "north america": "North America USA Canada",
+            "united states": "United States USA",
+            "canada": "Canada",
+            "europe": "Europe",
+            "united kingdom": "United Kingdom UK",
+            "global": "creator",
+        }
+        market_query = market_hints.get(market_term.lower(), market_term)
+        query_groups = [
+            [f"{term} {market_query} creator" for term in terms],
+            [f"{term} review" for term in terms],
+            [f"{term} YouTube creator" for term in terms],
+        ]
+        queries = [query for group in query_groups for query in group]
+        return queries[: max(1, min(int(max_queries), 12))]
+
+    domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
+    if not domain:
+        raise ValueError("platform must be youtube, instagram or tiktok")
     path = "reel" if platform == "instagram" else "@"
     market_hints = {
         "north america": '("USA" OR "Canada")',
@@ -119,19 +138,170 @@ def simulated_search_results(platform: str, market: str, topic: str, count: int)
     for index in range(1, max(1, min(int(count), 30)) + 1):
         handle = f"lumos_demo_not_real_{index:02d}"
         term = terms[(index - 1) % len(terms)]
-        if platform == "instagram":
+        if platform == "youtube":
+            url = f"https://www.youtube.com/watch?v=DEMO_NOT_REAL_{index:02d}"
+        elif platform == "instagram":
             url = f"https://www.instagram.com/reel/DEMO_NOT_REAL_{index:02d}/"
         else:
             url = f"https://www.tiktok.com/@{handle}/video/900000000000000{index:02d}"
-        rows.append(
-            {
-                "title": f"@{handle} synthetic {term} review",
-                "snippet": f"Simulation only. {market} creator evidence for {term}; not a real account.",
-                "url": url,
-                "query": f"offline simulation: {term}",
-            }
-        )
+        row = {
+            "title": f"@{handle} synthetic {term} review",
+            "snippet": f"Simulation only. {market} creator evidence for {term}; not a real account.",
+            "url": url,
+            "query": f"offline simulation: {term}",
+        }
+        if platform == "youtube":
+            row.update(
+                {
+                    "creator": f"Lumos Demo Not Real {index:02d}",
+                    "creator_url": f"https://www.youtube.com/@{handle}",
+                    "platform": "youtube",
+                }
+            )
+        rows.append(row)
     return rows
+
+
+def _matches_topic_evidence(result: dict[str, Any], terms: list[str]) -> bool:
+    """Require topic terms in public result evidence, excluding the search query."""
+    text = f"{result.get('title', '')} {result.get('snippet', '')}".lower()
+    for term in terms:
+        normalized = re.sub(r"\s+", " ", str(term or "").strip().lower())
+        if normalized and normalized in text:
+            return True
+        tokens = [
+            token
+            for token in re.findall(r"[a-z0-9]+", normalized)
+            if len(token) >= 4 and token not in {"review", "creator", "best", "with"}
+        ]
+        if tokens and sum(token in text for token in tokens) >= min(2, len(tokens)):
+            return True
+    return False
+
+
+def _is_youtube_profile_url(url: str) -> bool:
+    return bool(
+        re.match(
+            r"^https?://(?:www\.)?youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+)",
+            url,
+            flags=re.I,
+        )
+    )
+
+
+def _youtube_profiles_from_results(
+    results: list[dict[str, Any]],
+    *,
+    parser: SkillKOLDiscoverySource,
+    market: str,
+    source_label: str,
+    max_results: int,
+    relevance_terms: list[str],
+) -> tuple[list[CreatorProfile], dict[str, list[str]]]:
+    """Convert yt-dlp video results into deduplicated creator profiles with evidence."""
+    evidence_by_key: dict[str, list[Any]] = {}
+    for result in results:
+        if not _matches_topic_evidence(result, relevance_terms):
+            continue
+        video_url = normalize_url(str(result.get("url", "")))
+        creator_url = normalize_url(str(result.get("creator_url", "")))
+        if not video_url or not _is_youtube_profile_url(creator_url):
+            continue
+        handle = extract_handle(creator_url, "youtube")
+        evidence = parser._evidence_from_text(
+            text=(
+                f"{creator_url} {result.get('creator', '')} {result.get('title', '')} "
+                f"{result.get('snippet', '')}"
+            ),
+            platform="youtube",
+            source_file=source_label,
+            title=str(result.get("title", "")),
+            evidence_url=video_url,
+            creator_name=str(result.get("creator", "")),
+            handle=handle,
+            relationship_type="youtube_search",
+            confidence=0.68,
+            observed_or_inferred="Observed",
+        )
+        evidence.profile_url = creator_url
+        key = parser._dedupe_key(evidence)
+        if key:
+            evidence_by_key.setdefault(key, []).append(evidence)
+
+    profiles: list[CreatorProfile] = []
+    evidence_links: dict[str, list[str]] = {}
+    for key, evidence_rows in evidence_by_key.items():
+        profile = parser._merge_evidence(key, evidence_rows, target_market=market)
+        if not profile:
+            continue
+        profile.source = source_label
+        profile.confidence = max(profile.confidence, 0.71)
+        profile.bio = f"{profile.bio} | discovery: free YouTube video search".strip(" |")
+        evidence_links[profile.creator_id] = list(
+            dict.fromkeys(row.evidence_url for row in evidence_rows if row.evidence_url)
+        )
+        profiles.append(profile)
+
+    profiles.sort(key=lambda profile: (profile.confidence, bool(profile.profile_url), profile.name), reverse=True)
+    selected = profiles[:max_results]
+    selected_links = {profile.creator_id: evidence_links.get(profile.creator_id, []) for profile in selected}
+    return selected, selected_links
+
+
+def _discover_youtube_profiles(
+    *,
+    queries: list[str],
+    market: str,
+    relevance_terms: list[str],
+    max_results: int,
+    parser: SkillKOLDiscoverySource,
+) -> tuple[list[CreatorProfile], dict[str, list[str]], dict[str, Any]]:
+    """Run bounded, API-free YouTube searches and retain per-query diagnostics."""
+    source = YouTubeDataSource()
+    all_results: list[dict[str, Any]] = []
+    query_diagnostics: list[dict[str, Any]] = []
+    profiles: list[CreatorProfile] = []
+    evidence_links: dict[str, list[str]] = {}
+    per_query_limit = min(10, max_results)
+
+    for index, query in enumerate(queries, start=1):
+        try:
+            batch = source.search(query=query, max_results=per_query_limit)
+            status = "ok" if batch else "no_results"
+            error = ""
+        except Exception as exc:
+            batch = []
+            status = "error"
+            error = str(exc)[:180]
+        all_results.extend(batch)
+        profiles, evidence_links = _youtube_profiles_from_results(
+            all_results,
+            parser=parser,
+            market=market,
+            source_label="youtube_yt_dlp",
+            max_results=max_results,
+            relevance_terms=relevance_terms,
+        )
+        diagnostic = {
+            "index": index,
+            "query": query,
+            "search_result_count": len(batch),
+            "candidate_key_count": len(profiles),
+            "status": status,
+        }
+        if error:
+            diagnostic["error"] = error
+        query_diagnostics.append(diagnostic)
+        if len(profiles) >= max_results:
+            break
+
+    diagnostics = {
+        "status": "ok" if profiles else "no_results",
+        "input_result_count": len(all_results),
+        "candidate_count": len(profiles),
+        "query_diagnostics": query_diagnostics,
+    }
+    return profiles, evidence_links, diagnostics
 
 
 def _cache_key(platform: str, market: str, topic: str, max_queries: int, max_results: int) -> str:
@@ -189,6 +359,9 @@ def _shortlist_rows(
             or "/p/" in evidence_url
             or "/tv/" in evidence_url
             or "/video/" in evidence_url
+            or "youtube.com/watch" in evidence_url
+            or "youtube.com/shorts/" in evidence_url
+            or "youtu.be/" in evidence_url
         )
         evidence_type = "content" if is_content_evidence else "profile_only"
         rows.append(
@@ -221,6 +394,14 @@ def _profiles_from_rows(rows: list[dict[str, Any]]) -> list[CreatorProfile]:
     return [CreatorProfile.from_dict(row) for row in rows]
 
 
+def _stable_creator_id(platform: str, row: dict[str, Any]) -> str:
+    handle = str(row.get("handle", "")).lstrip("@").strip().lower()
+    if handle:
+        return f"{platform}_{handle}"
+    seed = str(row.get("profile_url") or row.get("name") or row.get("evidence_url") or "candidate")
+    return f"{platform}_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+
+
 def run_team_quick_search(
     *,
     platform: str = "instagram",
@@ -237,8 +418,8 @@ def run_team_quick_search(
 ) -> TeamQuickSearchResult:
     """Generate and export a shortlist using free public search or simulation."""
     platform = platform.strip().lower()
-    if platform not in {"instagram", "tiktok"}:
-        raise ValueError("platform must be instagram or tiktok")
+    if platform not in {"youtube", "instagram", "tiktok"}:
+        raise ValueError("platform must be youtube, instagram or tiktok")
     max_results = max(1, min(int(max_results), 100))
     max_queries = max(1, min(int(max_queries), 12))
     data_root = Path(data_root)
@@ -262,13 +443,12 @@ def run_team_quick_search(
         diagnostics = cached.get("diagnostics", {})
     else:
         parser = SkillKOLDiscoverySource()
-        source = LiveWebKOLDiscoverySource(evidence_parser=parser, timeout_sec=8)
         if simulate:
             search_results = simulated_search_results(platform, market, topic, max_results)
-        if search_results is not None:
-            profiles = source.discover_profiles_from_results(
+        if platform == "youtube" and search_results is not None:
+            profiles, evidence_links = _youtube_profiles_from_results(
                 search_results,
-                platform=platform,
+                parser=parser,
                 market=market,
                 source_label="offline_simulation" if simulate else "team_search_results",
                 max_results=max_results,
@@ -280,23 +460,49 @@ def run_team_quick_search(
                 "candidate_count": len(profiles),
                 "query_diagnostics": [],
             }
-        else:
-            profiles = source.discover_profiles(
-                platform=platform,
-                market=market,
+        elif platform == "youtube":
+            profiles, evidence_links, diagnostics = _discover_youtube_profiles(
                 queries=queries,
-                max_results=max_results,
+                market=market,
                 relevance_terms=parse_topic_terms(topic),
+                max_results=max_results,
+                parser=parser,
             )
-            diagnostics = {
-                "status": "ok",
-                "candidate_count": len(profiles),
-                "query_diagnostics": source.last_query_diagnostics,
-            }
-            errors = [row for row in source.last_query_diagnostics if row.get("status") == "error"]
-            if errors:
-                warnings.append(f"{len(errors)} public search queries failed or timed out")
-        rows = _shortlist_rows(profiles, source.last_evidence_links, source_mode, generated_at)
+        else:
+            source = LiveWebKOLDiscoverySource(evidence_parser=parser, timeout_sec=8)
+            if search_results is not None:
+                profiles = source.discover_profiles_from_results(
+                    search_results,
+                    platform=platform,
+                    market=market,
+                    source_label="offline_simulation" if simulate else "team_search_results",
+                    max_results=max_results,
+                    relevance_terms=parse_topic_terms(topic),
+                )
+                diagnostics = {
+                    "status": "ok",
+                    "input_result_count": len(search_results),
+                    "candidate_count": len(profiles),
+                    "query_diagnostics": [],
+                }
+            else:
+                profiles = source.discover_profiles(
+                    platform=platform,
+                    market=market,
+                    queries=queries,
+                    max_results=max_results,
+                    relevance_terms=parse_topic_terms(topic),
+                )
+                diagnostics = {
+                    "status": "ok",
+                    "candidate_count": len(profiles),
+                    "query_diagnostics": source.last_query_diagnostics,
+                }
+                errors = [row for row in source.last_query_diagnostics if row.get("status") == "error"]
+                if errors:
+                    warnings.append(f"{len(errors)} public search queries failed or timed out")
+            evidence_links = source.last_evidence_links
+        rows = _shortlist_rows(profiles, evidence_links, source_mode, generated_at)
         if not simulate and search_results is None:
             write_json(
                 cache_path,
@@ -350,7 +556,7 @@ def run_team_quick_search(
         candidate_rows = []
         for row in rows:
             candidate = dict(row)
-            candidate["creator_id"] = f"{platform}_{row['handle'].lstrip('@').lower()}"
+            candidate["creator_id"] = _stable_creator_id(platform, row)
             candidate["evidence_links"] = [row["evidence_url"]] if row.get("evidence_url") else []
             candidate_rows.append(candidate)
         store.upsert_discovery_candidates(
@@ -378,7 +584,7 @@ def run_team_quick_search(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate a team-ready KOL shortlist without required APIs")
-    parser.add_argument("--platform", choices=["instagram", "tiktok"], default="instagram")
+    parser.add_argument("--platform", choices=["youtube", "instagram", "tiktok"], default="youtube")
     parser.add_argument("--market", default="North America")
     parser.add_argument("--topic", default=DEFAULT_TOPIC)
     parser.add_argument("--max-results", type=int, default=20)

@@ -6,6 +6,7 @@ from influencer_marketing_system.scripts.team_quickstart import (
     build_team_search_queries,
     run_team_quick_search,
 )
+from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 
 
 def test_team_query_builder_uses_only_requested_topics_and_budget():
@@ -22,6 +23,21 @@ def test_team_query_builder_uses_only_requested_topics_and_budget():
     assert any("family cycling" in query for query in queries)
     assert any('"USA" OR "Canada"' in query for query in queries)
     assert not any("Lumos helmet" in query for query in queries)
+
+
+def test_youtube_query_builder_uses_native_search_terms_and_market():
+    queries = build_team_search_queries(
+        "youtube",
+        "North America",
+        "cargo bike, family cycling",
+        max_queries=5,
+    )
+
+    assert len(queries) == 5
+    assert all("site:" not in query for query in queries)
+    assert any("cargo bike" in query for query in queries)
+    assert any("family cycling" in query for query in queries)
+    assert any("North America USA Canada" in query for query in queries)
 
 
 def test_offline_simulation_generates_downloadable_shortlist_without_persisting(tmp_path, monkeypatch):
@@ -95,3 +111,100 @@ def test_imported_public_results_persist_creator_and_evidence(tmp_path):
     saved = discovery_path.read_text(encoding="utf-8")
     assert "canadawinterrider" in saved
     assert "https://www.tiktok.com/@canadawinterrider/video/1234567890" in saved
+
+
+def test_youtube_simulation_generates_channel_and_video_evidence(tmp_path):
+    result = run_team_quick_search(
+        platform="youtube",
+        market="North America",
+        topic="smart bike helmet, urban cycling",
+        max_results=8,
+        max_queries=4,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        simulate=True,
+        persist_candidates=False,
+    )
+
+    assert len(result.rows) == 8
+    assert all(row["platform"] == "youtube" for row in result.rows)
+    assert all(row["profile_url"].startswith("https://www.youtube.com/@lumos_demo_not_real_") for row in result.rows)
+    assert all(row["evidence_url"].startswith("https://www.youtube.com/watch?v=DEMO_NOT_REAL_") for row in result.rows)
+    assert all(row["evidence_type"] == "content" for row in result.rows)
+    assert result.warnings == ["Simulation rows are synthetic and were not added to the discovery pool"]
+
+
+def test_imported_youtube_results_deduplicate_channel_and_persist_video_evidence(tmp_path):
+    data_root = tmp_path / "data"
+    result = run_team_quick_search(
+        platform="youtube",
+        market="North America",
+        topic="cargo bike",
+        max_results=5,
+        max_queries=4,
+        data_root=data_root,
+        output_dir=tmp_path / "exports",
+        search_results=[
+            {
+                "title": "Cargo bike helmet safety review",
+                "url": "https://www.youtube.com/watch?v=review-one",
+                "creator": "City Cycling Lab",
+                "creator_url": "https://www.youtube.com/@citycyclinglab",
+                "query": "cargo bike review",
+            },
+            {
+                "title": "Family cargo bike commute test",
+                "url": "https://youtu.be/review-two",
+                "creator": "City Cycling Lab",
+                "creator_url": "https://www.youtube.com/@citycyclinglab",
+                "query": "cargo bike creator",
+            },
+        ],
+    )
+
+    assert len(result.rows) == 1
+    assert result.rows[0]["name"] == "City Cycling Lab"
+    assert result.rows[0]["handle"] == "citycyclinglab"
+    assert result.rows[0]["profile_url"] == "https://www.youtube.com/@citycyclinglab"
+    assert result.rows[0]["evidence_type"] == "content"
+    assert result.rows[0]["market"] == "North America / Needs Review"
+    saved = (data_root / "processed" / "discovery_candidates.tsv").read_text(encoding="utf-8")
+    assert "youtube_citycyclinglab" in saved
+    assert "https://www.youtube.com/watch?v=review-one" in saved
+
+
+def test_live_youtube_branch_uses_free_search_adapter(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_search(self, query, max_results):
+        calls.append((query, max_results))
+        return [
+            {
+                "title": "Urban cycling helmet review",
+                "url": "https://www.youtube.com/watch?v=public-result",
+                "creator": "Everyday Bike Lab",
+                "creator_url": "https://www.youtube.com/@everydaybikelab",
+                "query": query,
+            }
+        ]
+
+    monkeypatch.setattr(YouTubeDataSource, "search", fake_search)
+    result = run_team_quick_search(
+        platform="youtube",
+        market="Global",
+        topic="urban cycling",
+        max_results=1,
+        max_queries=3,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][1] == 1
+    assert len(result.rows) == 1
+    assert result.rows[0]["handle"] == "everydaybikelab"
+    assert result.rows[0]["evidence_url"].endswith("watch?v=public-result")
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    assert diagnostics["diagnostics"]["query_diagnostics"][0]["status"] == "ok"

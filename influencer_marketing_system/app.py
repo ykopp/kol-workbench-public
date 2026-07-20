@@ -2457,14 +2457,14 @@ def render_historical_library():
 def render_find_kols():
     page_header(
         "Find KOLs",
-        "Generate a review-ready Instagram or TikTok shortlist from public web evidence.",
+        "Generate a review-ready YouTube, Instagram or TikTok shortlist from public evidence.",
         "Free search",
     )
 
     with st.form("team_quick_search_form"):
         c1, c2 = st.columns(2)
         with c1:
-            platform_label = st.selectbox("Platform", ["Instagram", "TikTok"])
+            platform_label = st.selectbox("Platform", ["YouTube", "Instagram", "TikTok"])
             market = st.selectbox(
                 "Market",
                 ["North America", "United States", "Canada", "Europe", "United Kingdom", "Global"],

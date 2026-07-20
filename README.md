@@ -6,7 +6,7 @@
 
 ## 一键启动
 
-需要 Python 3.11 或更高版本，不需要 API，也不需要登录 Instagram/TikTok 浏览器账号。
+需要 Python 3.11 或更高版本，不需要 API，也不需要登录 YouTube/Instagram/TikTok 浏览器账号。
 
 - macOS：双击 `launch.command`。
 - Windows：双击 `launch_windows.bat`。
@@ -32,7 +32,7 @@ streamlit run influencer_marketing_system/app.py
 
 ## 主要能力
 
-- `Find KOLs`：零 API 快速生成 Instagram/TikTok 候选名单并下载 CSV/TSV。
+- `Find KOLs`：零 API 快速生成 YouTube/Instagram/TikTok 候选名单并下载 CSV/TSV。
 - `Historical Library`：管理经审核的 KOL 资料与来源。
 - `Discover New KOLs`：从历史 skill 产物、公开网页搜索或 CSV/TSV 导入中发现候选。
 - `L1 Collection`：采集并整理 YouTube、Instagram、TikTok、Reddit 候选和证据。
@@ -42,17 +42,18 @@ streamlit run influencer_marketing_system/app.py
 
 所有采集和监控都由用户手动触发，不包含定时任务。
 
-## TikTok 与 Instagram 搜索
+## YouTube、TikTok 与 Instagram 搜索
 
-系统现已支持 TikTok 和 Instagram 的公开网页候选发现：
+系统现已支持 YouTube、TikTok 和 Instagram 的公开候选发现：
 
-1. 首页默认使用免费的 `ddgs` 与公开搜索结果页；只运行用户填写的主题和市场词，默认最多 6 条查询。
-2. 可导入浏览器或其他搜索工具导出的 `title,snippet,url,query` CSV/TSV。
-3. 可选使用用户自己的 Firecrawl 云端密钥，或自己部署的 Firecrawl 服务。
-4. 每次运行保存搜索词、每条查询命中数、候选示例、来源和数据质量摘要。
-5. 相同首页搜索缓存 24 小时，减少重复访问和免费搜索限流。
+1. YouTube 首页搜索使用免费的 `yt-dlp` 公开视频搜索，同时保留频道主页与具体视频证据，不需要 API key。
+2. Instagram/TikTok 首页搜索使用免费的 `ddgs` 与公开搜索结果页；只运行用户填写的主题和市场词，默认最多 6 条查询。
+3. 可导入浏览器或其他搜索工具导出的 CSV/TSV 搜索结果。
+4. 可选使用用户自己的 Firecrawl 云端密钥，或自己部署的 Firecrawl 服务。
+5. 每次运行保存搜索词、每条查询命中数、候选示例、来源和数据质量摘要。
+6. 相同首页搜索缓存 24 小时，减少重复访问和免费搜索限流。
 
-这项能力覆盖“公开网页可检索到的 TikTok/Instagram 证据”，不等同于平台官方站内完整索引。平台未公开、需要登录、受地区限制或未被搜索引擎收录的账号可能无法发现；粉丝量、受众地域和内容表现仍需人工或合规数据源复核。
+这项能力覆盖 YouTube 公开视频搜索，以及公开网页可检索到的 TikTok/Instagram 证据，不等同于任何平台的官方完整索引。平台未公开、需要登录、受地区限制或未被搜索引擎收录的账号可能无法发现；粉丝量、受众地域和内容表现仍需人工或合规数据源复核。
 
 示例命令：
 
@@ -83,7 +84,7 @@ cp .env.example .env
 
 然后只填写你或团队自己申请并获准使用的变量：
 
-- `YOUTUBE_API_KEY`：提高 YouTube 搜索稳定性。
+- `YOUTUBE_API_KEY`：预留给团队自行接入的 YouTube Data API；当前首页搜索不读取此变量。
 - `FIRECRAWL_API_KEY`：使用自己的 Firecrawl Cloud 账户。
 - `FIRECRAWL_API_URL`：连接自己的 Firecrawl 自托管实例。
 - `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`：可选 Reddit OAuth。
@@ -113,7 +114,7 @@ python sentiment_monitor/scripts/run_pipeline.py weekly --days 7 --web-source au
 
 ```bash
 python -m influencer_marketing_system.scripts.team_quickstart \
-  --platform instagram \
+  --platform youtube \
   --market "North America" \
   --topic "smart bike helmet, urban cycling" \
   --max-results 10 \
@@ -129,7 +130,7 @@ python scripts/self_check.py
 
 ## 数据边界
 
-- 免费公开搜索适合发现线索，不是 Instagram/TikTok 官方数据库。
+- 免费公开搜索适合发现线索，不是 YouTube/Instagram/TikTok 官方数据库。
 - 缺失发布时间、观看、点赞或粉丝量时，系统会降低置信度并提示补充，不会把缺失值伪装成真实低表现。
 - 预算为保守估算，正式报价、受众真实性、品牌安全和授权范围必须人工确认。
 - 新候选应先进入 discovery pool，证据复核后再进入实际合作决策。
