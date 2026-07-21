@@ -13,7 +13,24 @@
 
 首次运行会在仓库内安装独立环境并生成虚构演示数据；以后再次双击会直接启动，只有依赖清单变化时才会重新安装。浏览器通常会打开 <http://localhost:8501>。
 
-进入首页 `Find KOLs`，选择平台、市场并填写产品或创作者主题，点击 `Find KOLs` 即可。默认只运行免费公开网页搜索，同一搜索条件会缓存 24 小时，避免重复查询。`Offline demo` 会完整生成可下载名单，但所有账号均为虚构对象，也不会写入真实候选库。
+## 一键更新
+
+开始更新前先关闭正在运行的 Lumos 页面和终端窗口。
+
+- macOS：双击 `update.command`。
+- Windows：双击 `update_windows.bat`。
+
+更新器只会把干净的 `main` 分支安全快进到 GitHub 最新版本，然后自动启动系统。它不会执行强制覆盖，也不会改动被 Git 忽略的 `.env`、数据库、浏览器状态、搜索结果和导出文件。发现源码有本地改动、当前不是 `main` 分支或无法连接 GitHub 时，更新器会停止并显示原因。
+
+已经在使用旧版本的同事需要先在项目目录执行一次：
+
+```bash
+git pull --ff-only origin main
+```
+
+获得更新入口后，以后只需双击对应的更新文件。通过 GitHub ZIP 下载的目录没有 Git 历史，不能自动更新；应重新使用 `git clone https://github.com/ykopp/lumos-kol-workbench-public.git` 安装一次。
+
+进入首页 `Find KOLs`，选择平台、市场并填写产品或创作者主题；展开 `Target profile` 还可指定创作者类型、创作者年龄、受众年龄、受众侧重、兴趣、内容语言和粉丝区间。点击 `Find KOLs` 后默认只运行免费公开网页搜索，同一搜索条件会缓存 24 小时，避免重复查询。`Offline demo` 会完整生成可下载名单，但所有账号均为虚构对象，也不会写入真实候选库。
 
 也可以使用命令行：
 
@@ -32,7 +49,7 @@ streamlit run influencer_marketing_system/app.py
 
 ## 主要能力
 
-- `Find KOLs`：零 API 快速生成 YouTube/Instagram/TikTok 候选名单并下载 CSV/TSV。
+- `Find KOLs`：零 API 快速生成 YouTube/Instagram/TikTok 候选名单，可按目标画像排序或严格筛选并下载 CSV/TSV。
 - `Historical Library`：管理经审核的 KOL 资料与来源。
 - `Discover New KOLs`：从历史 skill 产物、公开网页搜索或 CSV/TSV 导入中发现候选。
 - `L1 Collection`：采集并整理 YouTube、Instagram、TikTok、Reddit 候选和证据。
@@ -65,6 +82,39 @@ streamlit run influencer_marketing_system/app.py
 6. KOL 主名单默认排除明确的 IBD、品牌、媒体和机构账号；被排除对象仍在页面和 diagnostics JSON 中保留分类原因，便于审计或转到渠道/PR 工作流。
 7. `unknown` 表示公开证据不足以确认个人身份，会保留为 `needs_review`，不会被描述为已确认个人 KOL。
 8. 最终导出 CSV/TSV，并且只有 KOL 主名单会写入 discovery pool；评分前仍需补充粉丝、受众地域、近期内容和品牌安全证据。
+
+### 定向找 KOL
+
+`Target profile` 支持以下筛选条件：
+
+- 创作者类型：评测、通勤、运动员、教练、生活方式、科技。
+- 创作者年龄：只接受简介、标题等公开文字中的明确年龄，不根据头像或外貌推断。
+- 受众年龄与性别侧重：基于公开内容主题做弱代理判断，不等同于平台后台受众数据。
+- 受众兴趣与内容语言：用于扩展搜索词，并在候选公开文字中检查证据。
+- 粉丝区间：有公开粉丝数时校验；没有时标记为未知，不当作低表现。
+
+默认使用 `Rank all`：优先排列有匹配证据的候选，同时保留资料未知者供人工复核。`Evidence only` 只保留所有已选条件都有公开证据且全部匹配的候选，结果会更少，适合二次收窄而不是首次发现。
+
+定向命令行示例：
+
+```bash
+python -m influencer_marketing_system.scripts.team_quickstart \
+  --platform youtube \
+  --market "North America" \
+  --topic "smart bike helmet, urban cycling" \
+  --creator-type reviewer \
+  --creator-type commuter \
+  --creator-age 25-34 \
+  --audience-age 25-34 \
+  --audience-focus all_genders \
+  --audience-interests "urban commuting,e-bike safety" \
+  --content-language english \
+  --follower-min 10000 \
+  --follower-max 500000 \
+  --targeting-mode rank_all
+```
+
+导出的 `target_match_score` 只衡量已有证据是否匹配，`target_evidence_coverage` 衡量已选条件有多少能够验证；必须结合 `target_unknown_fields` 一起阅读。
 
 示例命令：
 

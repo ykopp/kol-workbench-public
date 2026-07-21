@@ -31,6 +31,12 @@ from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery i
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 from influencer_marketing_system.shared.data_store import DataStore
 from influencer_marketing_system.shared.models import CreatorProfile
+from influencer_marketing_system.shared.targeting import (
+    CREATOR_TYPES,
+    TargetingCriteria,
+    evaluate_targeting,
+    targeting_query_hints,
+)
 from influencer_marketing_system.shared.utils import extract_handle, normalize_url, write_json
 
 
@@ -55,6 +61,12 @@ SHORTLIST_FIELDS = (
     "discovery_mode",
     "data_status",
     "recommended_action",
+    "target_match_status",
+    "target_match_score",
+    "target_evidence_coverage",
+    "target_match_reasons",
+    "target_unknown_fields",
+    "targeting_summary",
     "generated_at",
 )
 
@@ -70,6 +82,7 @@ class TeamQuickSearchResult:
     from_cache: bool
     queries: list[str]
     warnings: list[str]
+    targeting: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -95,11 +108,22 @@ def build_team_search_queries(
     market: str,
     topic: str,
     max_queries: int = 6,
+    targeting: TargetingCriteria | dict[str, Any] | None = None,
 ) -> list[str]:
     """Build only topic and market queries, omitting unrelated default pools."""
     platform = platform.strip().lower()
     terms = parse_topic_terms(topic)
+    criteria = (
+        targeting
+        if isinstance(targeting, TargetingCriteria)
+        else TargetingCriteria.from_dict(targeting)
+    )
+    hints = targeting_query_hints(criteria)
     market_term = (market or "Global").strip()
+
+    def with_hint(query: str, index: int) -> str:
+        return f'{query} "{hints[index % len(hints)]}"' if hints else query
+
     if platform == "youtube":
         market_hints = {
             "north america": "North America USA Canada",
@@ -116,6 +140,7 @@ def build_team_search_queries(
             [f"{term} YouTube creator" for term in terms],
         ]
         queries = [query for group in query_groups for query in group]
+        queries = [with_hint(query, index) for index, query in enumerate(queries)]
         return queries[: max(1, min(int(max_queries), 12))]
 
     domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
@@ -138,6 +163,7 @@ def build_team_search_queries(
         [f'site:{domain}/{path} "{term}"' for term in terms],
     ]
     queries = [query for group in query_groups for query in group]
+    queries = [with_hint(query, index) for index, query in enumerate(queries)]
     return queries[: max(1, min(int(max_queries), 12))]
 
 
@@ -388,15 +414,23 @@ def _discover_youtube_profiles(
     return profiles, excluded_profiles, evidence_links, diagnostics
 
 
-def _cache_key(platform: str, market: str, topic: str, max_queries: int, max_results: int) -> str:
+def _cache_key(
+    platform: str,
+    market: str,
+    topic: str,
+    max_queries: int,
+    max_results: int,
+    targeting: TargetingCriteria,
+) -> str:
     payload = json.dumps(
         {
-            "schema_version": 3,
+            "schema_version": 4,
             "platform": platform,
             "market": market,
             "topic": parse_topic_terms(topic),
             "max_queries": max_queries,
             "max_results": max_results,
+            "targeting": targeting.to_dict(),
         },
         ensure_ascii=True,
         sort_keys=True,
@@ -434,6 +468,7 @@ def _shortlist_rows(
     evidence_links: dict[str, list[str]],
     source_mode: str,
     generated_at: str,
+    targeting_results: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for profile in profiles:
@@ -453,33 +488,35 @@ def _shortlist_rows(
             or "youtu.be/" in evidence_url
         )
         evidence_type = "content" if is_content_evidence else "profile_only"
-        rows.append(
-            {
-                "name": profile.name,
-                "handle": profile.handle,
-                "platform": profile.platform,
-                "market": profile.market,
-                "profile_url": profile.profile_url,
-                "evidence_url": evidence_url,
-                "evidence_type": evidence_type,
-                "followers": "" if profile.followers is None else profile.followers,
-                "confidence": round(float(profile.confidence or 0), 2),
-                "content_categories": " | ".join(profile.content_categories),
-                "account_type": profile.account_type,
-                "account_type_confidence": round(float(profile.account_type_confidence or 0), 2),
-                "account_type_reason": profile.account_type_reason,
-                "kol_eligibility": profile.kol_eligibility,
-                "source": profile.source,
-                "discovery_mode": source_mode,
-                "data_status": (
-                    "profile_only_needs_content_evidence"
-                    if evidence_type == "profile_only"
-                    else "metrics_pending" if profile.followers is None else "profile_metrics_available"
-                ),
-                "recommended_action": "verify_evidence_before_outreach",
-                "generated_at": generated_at,
-            }
-        )
+        row = {
+            "name": profile.name,
+            "handle": profile.handle,
+            "platform": profile.platform,
+            "market": profile.market,
+            "profile_url": profile.profile_url,
+            "evidence_url": evidence_url,
+            "evidence_type": evidence_type,
+            "followers": "" if profile.followers is None else profile.followers,
+            "confidence": round(float(profile.confidence or 0), 2),
+            "content_categories": " | ".join(profile.content_categories),
+            "account_type": profile.account_type,
+            "account_type_confidence": round(float(profile.account_type_confidence or 0), 2),
+            "account_type_reason": profile.account_type_reason,
+            "kol_eligibility": profile.kol_eligibility,
+            "source": profile.source,
+            "discovery_mode": source_mode,
+            "data_status": (
+                "profile_only_needs_content_evidence"
+                if evidence_type == "profile_only"
+                else "metrics_pending"
+                if profile.followers is None
+                else "profile_metrics_available"
+            ),
+            "recommended_action": "verify_evidence_before_outreach",
+            "generated_at": generated_at,
+        }
+        row.update((targeting_results or {}).get(profile.creator_id, {}))
+        rows.append(row)
     return rows
 
 
@@ -527,6 +564,7 @@ def run_team_quick_search(
     persist_candidates: bool = True,
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
+    targeting: TargetingCriteria | dict[str, Any] | None = None,
 ) -> TeamQuickSearchResult:
     """Generate and export a shortlist using free public search or simulation."""
     platform = platform.strip().lower()
@@ -534,17 +572,27 @@ def run_team_quick_search(
         raise ValueError("platform must be youtube, instagram or tiktok")
     max_results = max(1, min(int(max_results), 100))
     max_queries = max(1, min(int(max_queries), 12))
+    targeting_criteria = (
+        targeting if isinstance(targeting, TargetingCriteria) else TargetingCriteria.from_dict(targeting)
+    )
+    discovery_limit = min(100, max_results * 3) if targeting_criteria.is_active() else max_results
     data_root = Path(data_root)
     output_dir = Path(output_dir) if output_dir else data_root / "reports" / "team_shortlists"
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    queries = build_team_search_queries(platform, market, topic, max_queries=max_queries)
+    queries = build_team_search_queries(
+        platform,
+        market,
+        topic,
+        max_queries=max_queries,
+        targeting=targeting_criteria,
+    )
     source_mode = "offline_simulation" if simulate else "free_public_web"
     warnings: list[str] = []
     from_cache = False
     excluded_rows: list[dict[str, Any]] = []
 
     cache_path = data_root / "raw" / "quick_search_cache" / (
-        _cache_key(platform, market, topic, max_queries, max_results) + ".json"
+        _cache_key(platform, market, topic, max_queries, max_results, targeting_criteria) + ".json"
     )
     cached = None if simulate or search_results is not None else _read_cache(cache_path, cache_hours)
     if cached is not None:
@@ -565,7 +613,7 @@ def run_team_quick_search(
                 parser=parser,
                 market=market,
                 source_label="offline_simulation" if simulate else "team_search_results",
-                max_results=max_results,
+                max_results=discovery_limit,
                 relevance_terms=parse_topic_terms(topic),
             )
             diagnostics = {
@@ -580,7 +628,7 @@ def run_team_quick_search(
                 queries=queries,
                 market=market,
                 relevance_terms=parse_topic_terms(topic),
-                max_results=max_results,
+                max_results=discovery_limit,
                 parser=parser,
             )
         else:
@@ -591,7 +639,7 @@ def run_team_quick_search(
                     platform=platform,
                     market=market,
                     source_label="offline_simulation" if simulate else "team_search_results",
-                    max_results=max_results,
+                    max_results=discovery_limit,
                     relevance_terms=parse_topic_terms(topic),
                 )
                 diagnostics = {
@@ -606,7 +654,7 @@ def run_team_quick_search(
                     platform=platform,
                     market=market,
                     queries=queries,
-                    max_results=max_results,
+                    max_results=discovery_limit,
                     relevance_terms=parse_topic_terms(topic),
                 )
                 diagnostics = {
@@ -621,7 +669,7 @@ def run_team_quick_search(
             evidence_links = source.last_evidence_links
             excluded_profiles = source.last_excluded_profiles
             if platform == "instagram" and not simulate and search_results is None and profiles:
-                instagram_enricher = InstagramFreeEnrichmentSource(max_profiles=min(max_results, 20))
+                instagram_enricher = InstagramFreeEnrichmentSource(max_profiles=min(discovery_limit, 20))
                 profiles = instagram_enricher.enrich_profiles_public(profiles)
                 diagnostics["instagram_public_metadata"] = instagram_enricher.last_summary
                 newly_excluded = [profile for profile in profiles if profile.kol_eligibility == "excluded"]
@@ -631,6 +679,48 @@ def run_team_quick_search(
                 diagnostics["instagram_public_metadata"]["newly_excluded_non_kol_count"] = len(
                     newly_excluded
                 )
+        targeting_results = {
+            profile.creator_id: evaluate_targeting(profile, targeting_criteria)
+            for profile in [*profiles, *excluded_profiles]
+        }
+        targeting_statuses = Counter(
+            result.get("target_match_status", "not_requested")
+            for result in targeting_results.values()
+        )
+        targeting_filtered_count = 0
+        if targeting_criteria.is_active():
+            status_rank = {
+                "matched": 4,
+                "partial_match": 3,
+                "evidence_insufficient": 2,
+                "mismatch": 1,
+            }
+            profiles.sort(
+                key=lambda profile: (
+                    status_rank.get(
+                        targeting_results.get(profile.creator_id, {}).get("target_match_status", ""),
+                        0,
+                    ),
+                    targeting_results.get(profile.creator_id, {}).get("target_match_score") or -1,
+                    targeting_results.get(profile.creator_id, {}).get("target_evidence_coverage") or -1,
+                    profile.confidence,
+                ),
+                reverse=True,
+            )
+            if targeting_criteria.mode == "evidence_only":
+                before = len(profiles)
+                profiles = [
+                    profile
+                    for profile in profiles
+                    if targeting_results.get(profile.creator_id, {}).get("target_match_status") == "matched"
+                ]
+                targeting_filtered_count = before - len(profiles)
+            profiles = profiles[:max_results]
+        diagnostics["targeting"] = {
+            "criteria": targeting_criteria.to_dict(),
+            "status_breakdown": dict(targeting_statuses),
+            "filtered_count": targeting_filtered_count,
+        }
         mismatch_count = _evidence_author_mismatch_count(
             [*profiles, *excluded_profiles],
             evidence_links,
@@ -638,8 +728,20 @@ def run_team_quick_search(
         diagnostics["evidence_author_mismatch_filtered_count"] = mismatch_count
         if mismatch_count:
             warnings.append(f"Filtered {mismatch_count} evidence links owned by a different account")
-        rows = _shortlist_rows(profiles, evidence_links, source_mode, generated_at)
-        excluded_rows = _shortlist_rows(excluded_profiles, evidence_links, source_mode, generated_at)
+        rows = _shortlist_rows(
+            profiles,
+            evidence_links,
+            source_mode,
+            generated_at,
+            targeting_results,
+        )
+        excluded_rows = _shortlist_rows(
+            excluded_profiles,
+            evidence_links,
+            source_mode,
+            generated_at,
+            targeting_results,
+        )
         diagnostics["account_type_breakdown"] = dict(
             Counter(row.get("account_type", "unknown") for row in [*rows, *excluded_rows])
         )
@@ -661,6 +763,11 @@ def run_team_quick_search(
         warnings.append(f"Filtered {len(excluded_rows)} non-KOL accounts ({summary})")
     if not rows:
         warnings.append("No creator candidates were found; broaden the topic or review filtered accounts")
+        if targeting_criteria.is_active() and targeting_criteria.mode == "evidence_only":
+            warnings.append(
+                "Evidence-only targeting may have removed candidates with unknown target fields; "
+                "switch to Rank all to review them"
+            )
     else:
         content_evidence_count = sum(row.get("evidence_type") == "content" for row in rows)
         market_review_count = sum("needs review" in str(row.get("market", "")).lower() for row in rows)
@@ -672,6 +779,15 @@ def run_team_quick_search(
             warnings.append(f"{market_review_count}/{len(rows)} candidate markets require manual verification")
     if simulate:
         warnings.append("Simulation rows are synthetic and were not added to the discovery pool")
+    if targeting_criteria.is_active() and rows:
+        insufficient = sum(
+            row.get("target_match_status") in {"partial_match", "evidence_insufficient"}
+            for row in rows
+        )
+        if insufficient:
+            warnings.append(
+                f"{insufficient}/{len(rows)} targeted candidates still have unknown profile or audience fields"
+            )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{platform}_{'demo_' if simulate else ''}kol_shortlist_{timestamp}"
@@ -697,6 +813,7 @@ def run_team_quick_search(
             "excluded_rows": excluded_rows,
             "queries": queries,
             "warnings": warnings,
+            "targeting": targeting_criteria.to_dict(),
             "diagnostics": diagnostics,
         },
     )
@@ -712,7 +829,10 @@ def run_team_quick_search(
         store.upsert_discovery_candidates(
             candidate_rows,
             source_file=str(csv_path.relative_to(data_root)) if csv_path.is_relative_to(data_root) else csv_path.name,
-            source_query=f"team_quick_search:market={market};topic={topic}",
+            source_query=(
+                f"team_quick_search:market={market};topic={topic};"
+                f"targeting={targeting_criteria.summary() or 'none'}"
+            ),
         )
         write_json(data_root / "raw" / f"{platform}_discovery_candidates.json", candidate_rows)
         write_json(
@@ -730,6 +850,7 @@ def run_team_quick_search(
         from_cache=from_cache,
         queries=queries,
         warnings=warnings,
+        targeting=targeting_criteria.to_dict(),
     )
 
 
@@ -745,6 +866,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--simulate", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--no-persist", action="store_true")
+    parser.add_argument("--creator-type", action="append", choices=CREATOR_TYPES, default=[])
+    parser.add_argument("--creator-age", choices=["18-24", "25-34", "35-44", "45-54", "55+"], default="")
+    parser.add_argument("--audience-age", choices=["18-24", "25-34", "35-44", "45-54", "55+"], default="")
+    parser.add_argument("--audience-focus", choices=["women", "men", "all_genders"], default="")
+    parser.add_argument("--audience-interests", default="")
+    parser.add_argument("--content-language", choices=["english", "spanish", "french"], default="")
+    parser.add_argument("--follower-min", type=int, default=None)
+    parser.add_argument("--follower-max", type=int, default=None)
+    parser.add_argument("--targeting-mode", choices=["rank_all", "evidence_only"], default="rank_all")
     args = parser.parse_args(argv)
 
     result = run_team_quick_search(
@@ -758,6 +888,17 @@ def main(argv: list[str] | None = None) -> int:
         simulate=args.simulate,
         persist_candidates=not args.no_persist,
         cache_hours=0 if args.no_cache else 24,
+        targeting={
+            "creator_types": args.creator_type,
+            "creator_age_band": args.creator_age,
+            "audience_age_band": args.audience_age,
+            "audience_focus": args.audience_focus,
+            "audience_interests": args.audience_interests,
+            "content_language": args.content_language,
+            "follower_min": args.follower_min,
+            "follower_max": args.follower_max,
+            "mode": args.targeting_mode,
+        },
     )
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.rows else 2

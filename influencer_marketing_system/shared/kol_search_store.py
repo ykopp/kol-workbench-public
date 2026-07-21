@@ -21,6 +21,14 @@ from .utils import read_json, read_jsonl, read_tsv, write_json, write_jsonl, wri
 
 KOL_PROVENANCE_FIELDS = ("source_pool", "source_file", "source_query")
 KOL_LIST_FIELDS = ("evidence_links", *KOL_PROVENANCE_FIELDS)
+KOL_REFRESH_FIELDS = {
+    "target_match_status",
+    "target_match_score",
+    "target_evidence_coverage",
+    "target_match_reasons",
+    "target_unknown_fields",
+    "targeting_summary",
+}
 LINK_STATUSES = {"ok", "redirected", "not_found", "blocked_or_unknown", "missing"}
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +172,9 @@ def merge_kol_record(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict
 
     for key, value in incoming.items():
         if key in KOL_LIST_FIELDS or key == "needs_review":
+            continue
+        if key in KOL_REFRESH_FIELDS:
+            merged[key] = value
             continue
         if _is_empty(merged.get(key)) and not _is_empty(value):
             merged[key] = value
