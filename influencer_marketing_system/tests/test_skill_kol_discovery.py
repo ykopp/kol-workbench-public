@@ -4,7 +4,10 @@ from influencer_marketing_system.layer1_collection.sources.brand_kol import Bran
 from influencer_marketing_system.layer1_collection.sources.account_classifier import classify_account
 from influencer_marketing_system.layer1_collection.sources.discovery_quality import summarize_profiles
 from influencer_marketing_system.layer1_collection.sources.firecrawl_kol_discovery import FirecrawlKOLDiscoverySource
-from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import InstagramFreeEnrichmentSource
+from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
+    InstagramFreeEnrichmentSource,
+    parse_instagram_public_metadata,
+)
 from influencer_marketing_system.layer1_collection.sources.instagram_session_enrichment import InstagramSessionEnrichmentSource
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import LiveWebKOLDiscoverySource
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_instagram_search_queries
@@ -654,6 +657,76 @@ def test_free_enrichment_gracefully_skips_when_dependency_missing(monkeypatch):
 
     assert enriched[0].followers is None
     assert "enrichment skipped" in enriched[0].bio
+
+
+def test_instagram_public_metadata_parses_open_graph_counts():
+    page_html = (
+        '<html><head><meta property="og:description" '
+        'content="47K Followers, 1,932 Following, 3,556 Posts - '
+        'See Instagram photos and videos from The Velographer (@the.velographer)" />'
+        "</head></html>"
+    )
+
+    metadata = parse_instagram_public_metadata(page_html)
+
+    assert metadata["followers"] == 47_000
+    assert metadata["following"] == 1_932
+    assert metadata["total_posts"] == 3_556
+    assert metadata["display_name"] == "The Velographer"
+
+
+def test_instagram_public_enrichment_adds_metrics_without_login_or_api():
+    page_html = (
+        '<meta property="og:description" content="16K Followers, 5,964 Following, '
+        '3,273 Posts - See Instagram photos and videos from Michael Calvino || '
+        'Cycling Creator (@michaelcalvino86)" />'
+    )
+    profile = CreatorProfile(
+        creator_id="instagram_michaelcalvino86",
+        name="@michaelcalvino86",
+        handle="michaelcalvino86",
+        platform="instagram",
+        profile_url="https://www.instagram.com/michaelcalvino86/",
+        confidence=0.62,
+        source="live_web_search",
+    )
+    enricher = InstagramFreeEnrichmentSource(
+        max_profiles=1,
+        public_fetcher=lambda url: page_html,
+    )
+
+    enriched = enricher.enrich_profiles_public([profile])
+
+    assert enriched[0].followers == 16_000
+    assert enriched[0].total_posts == 3_273
+    assert enriched[0].name == "Michael Calvino || Cycling Creator"
+    assert enriched[0].account_type == "creator"
+    assert enriched[0].kol_eligibility == "eligible"
+    assert enriched[0].source.endswith("+instagram_public_meta")
+    assert enricher.last_summary["followers_enriched"] == 1
+
+
+def test_instagram_public_enrichment_reclassifies_bike_store_as_ibd():
+    page_html = (
+        '<meta property="og:description" content="12K Followers, 900 Following, '
+        '2,000 Posts - See Instagram photos and videos from BICI | CANADA’S BIKE STORE '
+        '(@bicicletta.cc)" />'
+    )
+    profile = CreatorProfile(
+        creator_id="instagram_bicicletta_cc",
+        name="@bicicletta.cc",
+        handle="bicicletta.cc",
+        platform="instagram",
+        profile_url="https://www.instagram.com/bicicletta.cc/",
+        account_type="unknown",
+        kol_eligibility="needs_review",
+    )
+    enricher = InstagramFreeEnrichmentSource(public_fetcher=lambda url: page_html)
+
+    enriched = enricher.enrich_profiles_public([profile])
+
+    assert enriched[0].account_type == "ibd_retailer"
+    assert enriched[0].kol_eligibility == "excluded"
 
 
 def test_discovery_quality_summary_flags_missing_data():

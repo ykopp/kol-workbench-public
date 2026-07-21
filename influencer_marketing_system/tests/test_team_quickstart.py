@@ -7,8 +7,15 @@ from influencer_marketing_system.scripts.team_quickstart import (
     build_team_search_queries,
     run_team_quick_search,
 )
+from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
+    InstagramFreeEnrichmentSource,
+)
+from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import (
+    LiveWebKOLDiscoverySource,
+)
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 from influencer_marketing_system.layer1_collection.sources import youtube_source
+from influencer_marketing_system.shared.models import CreatorProfile
 
 
 def test_youtube_adapter_returns_video_and_channel_metadata(monkeypatch):
@@ -154,6 +161,91 @@ def test_imported_public_results_persist_creator_and_evidence(tmp_path):
     saved = discovery_path.read_text(encoding="utf-8")
     assert "canadawinterrider" in saved
     assert "https://www.tiktok.com/@canadawinterrider/video/1234567890" in saved
+
+
+def test_tiktok_video_author_overrides_mismatched_search_snippet_handle(tmp_path):
+    result = run_team_quick_search(
+        platform="tiktok",
+        market="North America",
+        topic="bike helmet review",
+        max_results=5,
+        max_queries=4,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        search_results=[
+            {
+                "title": "@wrongaccount reviews a smart bike helmet",
+                "snippet": "Featured creator @wrongaccount tests cycling safety gear.",
+                "url": "https://www.tiktok.com/@actualcreator/video/1234567890",
+                "query": "bike helmet review creator",
+            }
+        ],
+    )
+
+    assert len(result.rows) == 1
+    assert result.rows[0]["handle"] == "actualcreator"
+    assert result.rows[0]["profile_url"] == "https://www.tiktok.com/@actualcreator"
+    assert result.rows[0]["evidence_url"].startswith(
+        "https://www.tiktok.com/@actualcreator/video/"
+    )
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    assert diagnostics["diagnostics"]["evidence_author_mismatch_filtered_count"] == 0
+
+
+def test_live_instagram_enrichment_moves_newly_identified_ibd_to_excluded(
+    tmp_path,
+    monkeypatch,
+):
+    profile = CreatorProfile(
+        creator_id="instagram_bicicletta_cc",
+        name="@bicicletta.cc",
+        handle="bicicletta.cc",
+        platform="instagram",
+        profile_url="https://www.instagram.com/bicicletta.cc/",
+        account_type="unknown",
+        kol_eligibility="needs_review",
+        source="live_web_search",
+    )
+
+    def fake_discover(self, **kwargs):
+        self.last_evidence_links = {profile.creator_id: [profile.profile_url]}
+        self.last_excluded_profiles = []
+        self.last_query_diagnostics = []
+        return [profile]
+
+    def fake_enrich(self, profiles):
+        profiles = list(profiles)
+        profiles[0].name = "BICI | CANADA'S BIKE STORE"
+        profiles[0].account_type = "ibd_retailer"
+        profiles[0].account_type_confidence = 0.86
+        profiles[0].account_type_reason = "bike store"
+        profiles[0].kol_eligibility = "excluded"
+        self.last_summary = {"attempted": 1, "enriched": 1}
+        return profiles
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", fake_discover)
+    monkeypatch.setattr(InstagramFreeEnrichmentSource, "enrich_profiles_public", fake_enrich)
+
+    result = run_team_quick_search(
+        platform="instagram",
+        market="North America",
+        topic="cycling creator",
+        max_results=5,
+        max_queries=1,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+    )
+
+    assert result.rows == []
+    assert len(result.excluded_rows) == 1
+    assert result.excluded_rows[0]["account_type"] == "ibd_retailer"
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    assert diagnostics["diagnostics"]["instagram_public_metadata"][
+        "newly_excluded_non_kol_count"
+    ] == 1
 
 
 def test_quick_search_filters_ibd_and_media_but_keeps_auditable_classification(tmp_path):

@@ -21,6 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from influencer_marketing_system.shared.models import ContentMetric, CreatorProfile
+from influencer_marketing_system.shared.utils import extract_handle
 from .base import BaseDataSource
 from .skill_kol_discovery import DiscoveryEvidence, SkillKOLDiscoverySource
 
@@ -243,12 +244,14 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
                     continue
                 text = f"{result['title']} {result['snippet']} {result['url']}"
+                evidence_handle = extract_handle(result["url"], platform)
                 evidence = self.evidence_parser._evidence_from_text(
                     text=text,
                     platform=platform,
                     source_file=f"duckduckgo:{query}",
                     title=result["title"],
                     evidence_url=result["url"],
+                    handle=evidence_handle,
                     market="",
                     relationship_type="live_web_search",
                     confidence=0.50,
@@ -308,12 +311,15 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 f"{result.get('title', '')} {result.get('snippet', '')} "
                 f"{result.get('url', '')}"
             )
+            evidence_url = result.get("url", "")
+            evidence_handle = extract_handle(evidence_url, platform)
             evidence = self.evidence_parser._evidence_from_text(
                 text=text,
                 platform=platform,
                 source_file=source_label,
                 title=result.get("title", ""),
-                evidence_url=result.get("url", ""),
+                evidence_url=evidence_url,
+                handle=evidence_handle,
                 market="",
                 relationship_type="search_results_file",
                 confidence=0.54,
