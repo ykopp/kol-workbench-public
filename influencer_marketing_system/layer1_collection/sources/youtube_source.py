@@ -46,6 +46,7 @@ class YouTubeDataSource(BaseDataSource):
         if config_path:
             self.brands = self.load_brands(config_path)
         self.cache = CacheStore(ttl_hours=cache_ttl_hours)
+        self._public_channel_metadata_cache: Dict[str, Dict[str, Any]] = {}
 
     def search(
         self,
@@ -54,6 +55,12 @@ class YouTubeDataSource(BaseDataSource):
     ) -> List[Dict[str, Any]]:
         """Search YouTube using yt-dlp flat playlist mode."""
         return _yt_search(query, limit=max_results)
+
+    def fetch_public_channel_metadata(self, profile_url: str) -> Dict[str, Any]:
+        """Fetch public channel description and follower count without an API key."""
+        if profile_url not in self._public_channel_metadata_cache:
+            self._public_channel_metadata_cache[profile_url] = _yt_channel_metadata(profile_url)
+        return dict(self._public_channel_metadata_cache[profile_url])
 
     def fetch_profile(self, profile_url: str) -> CreatorProfile:
         """Fetch creator profile using Scrapling DynamicFetcher."""
@@ -149,10 +156,9 @@ class YouTubeDataSource(BaseDataSource):
 
 def _yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
     """Run yt-dlp flat search."""
-    template = "%(title)s\t%(webpage_url)s\t%(channel)s\t%(channel_url)s"
     cmd = [
         sys.executable, "-m", "yt_dlp",
-        "--flat-playlist", "--print", template,
+        "--flat-playlist", "--dump-json",
         f"ytsearch{limit}:{query}",
     ]
     try:
@@ -165,20 +171,64 @@ def _yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
         )
         results = []
         for line in proc.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 4:
-                results.append({
-                    "source": "youtube_yt_dlp",
-                    "query": query,
-                    "title": parts[0],
-                    "url": parts[1],
-                    "creator": parts[2],
-                    "creator_url": parts[3],
-                    "platform": "youtube",
-                })
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            video_url = item.get("webpage_url") or item.get("url") or ""
+            creator_url = item.get("uploader_url") or item.get("channel_url") or ""
+            results.append({
+                "source": "youtube_yt_dlp",
+                "query": query,
+                "title": item.get("title") or "",
+                "snippet": item.get("description") or "",
+                "url": video_url,
+                "creator": item.get("channel") or item.get("uploader") or "",
+                "creator_url": creator_url,
+                "creator_handle": item.get("uploader_id") or "",
+                "views": item.get("view_count"),
+                "duration_sec": item.get("duration"),
+                "platform": "youtube",
+            })
         return results[:limit]
     except Exception:
         return []
+
+
+def _yt_channel_metadata(profile_url: str) -> Dict[str, Any]:
+    """Return metadata-only public channel evidence via yt-dlp."""
+    if not profile_url:
+        return {}
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--playlist-items",
+        "0",
+        "--dump-single-json",
+        profile_url,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        item = json.loads(proc.stdout)
+        return {
+            "name": item.get("channel") or item.get("uploader") or item.get("title") or "",
+            "description": item.get("description") or "",
+            "followers": item.get("channel_follower_count"),
+            "creator_handle": item.get("uploader_id") or "",
+            "creator_url": item.get("uploader_url") or item.get("channel_url") or profile_url,
+            "channel_url": item.get("channel_url") or profile_url,
+        }
+    except (json.JSONDecodeError, OSError, subprocess.SubprocessError, ValueError):
+        return {}
 
 
 def _parse_subscribers_int(text: str) -> Optional[int]:

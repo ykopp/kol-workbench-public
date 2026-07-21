@@ -748,6 +748,47 @@ def test_find_kols_youtube_offline_demo_renders_shortlist():
     shortlist = at.dataframe[0].value
     assert len(shortlist) == 20
     assert set(shortlist["platform"]) == {"youtube"}
+    assert set(shortlist["account_type"]) == {"creator"}
+    assert set(shortlist["kol_eligibility"]) == {"eligible"}
     assert all(shortlist["profile_url"].str.startswith("https://www.youtube.com/@"))
     assert any("Simulation only" in warning.value for warning in at.warning)
     assert len(at.get("download_button")) == 2
+
+
+def test_find_kols_renders_filtered_non_kol_audit_table():
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.session_state["team_quick_search_result"] = {
+        "rows": [
+            {
+                "name": "Person Creator",
+                "handle": "personcreator",
+                "platform": "youtube",
+                "account_type": "creator",
+                "account_type_confidence": 0.82,
+                "kol_eligibility": "eligible",
+                "evidence_type": "content",
+            }
+        ],
+        "excluded_rows": [
+            {
+                "name": "Dealer Shop",
+                "handle": "dealershop",
+                "platform": "youtube",
+                "account_type": "ibd_retailer",
+                "account_type_confidence": 0.90,
+                "account_type_reason": "bike shop, authorized dealer",
+                "kol_eligibility": "excluded",
+            }
+        ],
+        "source_mode": "free_public_web",
+        "from_cache": False,
+        "warnings": [],
+    }
+
+    at.run()
+
+    assert not at.exception
+    assert "Filtered non-KOL accounts (1)" in [expander.label for expander in at.expander]
+    assert len(at.dataframe) == 2
+    assert at.dataframe[1].value.iloc[0]["account_type"] == "ibd_retailer"

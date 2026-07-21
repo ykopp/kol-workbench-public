@@ -1,5 +1,6 @@
 import csv
 import json
+import subprocess
 from pathlib import Path
 
 from influencer_marketing_system.scripts.team_quickstart import (
@@ -7,6 +8,45 @@ from influencer_marketing_system.scripts.team_quickstart import (
     run_team_quick_search,
 )
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
+from influencer_marketing_system.layer1_collection.sources import youtube_source
+
+
+def test_youtube_adapter_returns_video_and_channel_metadata(monkeypatch):
+    search_item = {
+        "title": "Bike helmet review",
+        "description": "Independent reviewer tests a commuter helmet.",
+        "webpage_url": "https://www.youtube.com/watch?v=video-one",
+        "channel": "City Rider",
+        "channel_url": "https://www.youtube.com/channel/UC123",
+        "uploader_id": "@cityrider",
+        "uploader_url": "https://www.youtube.com/@cityrider",
+        "view_count": 15000,
+        "duration": 420,
+    }
+    channel_item = {
+        "channel": "City Rider",
+        "description": "Independent cycling creator and reviewer.",
+        "channel_follower_count": 23000,
+        "uploader_id": "@cityrider",
+        "uploader_url": "https://www.youtube.com/@cityrider",
+        "channel_url": "https://www.youtube.com/channel/UC123",
+    }
+
+    def fake_run(cmd, **kwargs):
+        payload = search_item if "--dump-json" in cmd else channel_item
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload) + "\n", stderr="")
+
+    monkeypatch.setattr(youtube_source.subprocess, "run", fake_run)
+
+    results = youtube_source._yt_search("bike helmet review", limit=1)
+    metadata = youtube_source._yt_channel_metadata("https://www.youtube.com/@cityrider")
+
+    assert results[0]["snippet"].startswith("Independent reviewer")
+    assert results[0]["creator_url"] == "https://www.youtube.com/@cityrider"
+    assert results[0]["creator_handle"] == "@cityrider"
+    assert results[0]["views"] == 15000
+    assert metadata["followers"] == 23000
+    assert metadata["description"].startswith("Independent cycling creator")
 
 
 def test_team_query_builder_uses_only_requested_topics_and_budget():
@@ -64,6 +104,9 @@ def test_offline_simulation_generates_downloadable_shortlist_without_persisting(
     assert all(row["profile_url"].startswith("https://www.instagram.com/") for row in result.rows)
     assert all(row["evidence_url"].startswith("https://www.instagram.com/reel/") for row in result.rows)
     assert all(row["evidence_type"] == "content" for row in result.rows)
+    assert all(row["account_type"] == "creator" for row in result.rows)
+    assert all(row["kol_eligibility"] == "eligible" for row in result.rows)
+    assert result.excluded_rows == []
     assert all(row["recommended_action"] == "verify_evidence_before_outreach" for row in result.rows)
     assert Path(result.csv_path).is_file()
     assert Path(result.tsv_path).is_file()
@@ -113,6 +156,59 @@ def test_imported_public_results_persist_creator_and_evidence(tmp_path):
     assert "https://www.tiktok.com/@canadawinterrider/video/1234567890" in saved
 
 
+def test_quick_search_filters_ibd_and_media_but_keeps_auditable_classification(tmp_path):
+    data_root = tmp_path / "data"
+    result = run_team_quick_search(
+        platform="instagram",
+        market="North America",
+        topic="helmet review",
+        max_results=10,
+        max_queries=4,
+        data_root=data_root,
+        output_dir=tmp_path / "exports",
+        search_results=[
+            {
+                "title": "Helmet review by @cityrider",
+                "snippet": "Independent cycling creator and product reviewer in Toronto.",
+                "url": "https://www.instagram.com/cityrider/",
+                "query": "helmet review",
+            },
+            {
+                "title": "Downtown Bicycle Shop helmet review",
+                "snippet": "Local bike shop, authorized dealer, bicycle sales and service, and store hours.",
+                "url": "https://www.instagram.com/downtownbicycleshop/",
+                "query": "helmet review",
+            },
+            {
+                "title": "BikeRadar helmet review",
+                "snippet": "Cycling news from the editorial team.",
+                "url": "https://www.instagram.com/bikeradar/",
+                "query": "helmet review",
+            },
+        ],
+    )
+
+    assert [row["handle"] for row in result.rows] == ["cityrider"]
+    assert result.rows[0]["account_type"] == "creator"
+    assert result.rows[0]["kol_eligibility"] == "eligible"
+    assert {row["account_type"] for row in result.excluded_rows} == {
+        "ibd_retailer",
+        "media_publisher",
+    }
+    assert all(row["kol_eligibility"] == "excluded" for row in result.excluded_rows)
+    assert any("Filtered 2 non-KOL accounts" in warning for warning in result.warnings)
+
+    saved = (data_root / "processed" / "discovery_candidates.tsv").read_text(encoding="utf-8")
+    assert "cityrider" in saved
+    assert "downtownbicycleshop" not in saved
+    assert "bikeradar" not in saved
+    assert "account_type" in saved
+
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    assert diagnostics["excluded_non_kol_count"] == 2
+    assert len(diagnostics["excluded_rows"]) == 2
+
+
 def test_youtube_simulation_generates_channel_and_video_evidence(tmp_path):
     result = run_team_quick_search(
         platform="youtube",
@@ -131,6 +227,7 @@ def test_youtube_simulation_generates_channel_and_video_evidence(tmp_path):
     assert all(row["profile_url"].startswith("https://www.youtube.com/@lumos_demo_not_real_") for row in result.rows)
     assert all(row["evidence_url"].startswith("https://www.youtube.com/watch?v=DEMO_NOT_REAL_") for row in result.rows)
     assert all(row["evidence_type"] == "content" for row in result.rows)
+    assert all(row["account_type"] == "creator" for row in result.rows)
     assert result.warnings == ["Simulation rows are synthetic and were not added to the discovery pool"]
 
 
@@ -188,7 +285,16 @@ def test_live_youtube_branch_uses_free_search_adapter(tmp_path, monkeypatch):
             }
         ]
 
+    def fake_channel_metadata(self, profile_url):
+        return {
+            "description": "Independent cycling creator and product reviewer.",
+            "followers": 12000,
+            "creator_handle": "@everydaybikelab",
+            "creator_url": profile_url,
+        }
+
     monkeypatch.setattr(YouTubeDataSource, "search", fake_search)
+    monkeypatch.setattr(YouTubeDataSource, "fetch_public_channel_metadata", fake_channel_metadata)
     result = run_team_quick_search(
         platform="youtube",
         market="Global",
@@ -205,6 +311,8 @@ def test_live_youtube_branch_uses_free_search_adapter(tmp_path, monkeypatch):
     assert calls[0][1] == 1
     assert len(result.rows) == 1
     assert result.rows[0]["handle"] == "everydaybikelab"
+    assert result.rows[0]["account_type"] == "creator"
+    assert result.rows[0]["followers"] == 12000
     assert result.rows[0]["evidence_url"].endswith("watch?v=public-result")
     diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
     assert diagnostics["diagnostics"]["query_diagnostics"][0]["status"] == "ok"
