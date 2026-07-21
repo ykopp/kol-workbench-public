@@ -2504,25 +2504,28 @@ def render_find_kols():
         return
 
     rows = result.get("rows", [])
+    excluded_rows = result.get("excluded_rows", [])
     is_demo = result.get("source_mode") == "offline_simulation"
     evidence_count = sum(1 for row in rows if row.get("evidence_type") == "content")
-    metrics_pending = sum(1 for row in rows if row.get("data_status") != "profile_metrics_available")
+    confirmed_creators = sum(1 for row in rows if row.get("account_type") == "creator")
+    needs_review = sum(1 for row in rows if row.get("kol_eligibility") == "needs_review")
     mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
     metric_grid(
         [
-            ("Candidates", str(len(rows)), "Unique creator profiles"),
-            ("Content evidence", str(evidence_count), "Rows with a specific post link"),
-            ("Metrics pending", str(metrics_pending), "Profiles needing follower review"),
-            ("Source", mode_label, "No paid API required"),
+            ("KOL Candidates", str(len(rows)), "Creator or manual-review profiles"),
+            ("Confirmed Creators", str(confirmed_creators), "Public creator evidence found"),
+            ("Needs Review", str(needs_review), "Individual identity not yet confirmed"),
+            ("Filtered Non-KOL", str(len(excluded_rows)), "IBD, brand, media or organization"),
         ]
     )
+    st.caption(f"Source: {mode_label} · Content evidence: {evidence_count}/{len(rows)} · No paid API required")
 
     if is_demo:
         st.warning("Simulation only: all accounts are synthetic and were not added to the candidate pool.")
     elif not rows:
         st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
     else:
-        st.info("Public-web candidates require evidence, audience, and follower verification before outreach.")
+        st.info("The primary shortlist excludes classified IBD, brand, media and organization accounts.")
 
     if rows:
         frame = pd.DataFrame(rows)
@@ -2537,6 +2540,9 @@ def render_find_kols():
             "followers",
             "confidence",
             "content_categories",
+            "account_type",
+            "account_type_confidence",
+            "kol_eligibility",
             "data_status",
         ]
         st.dataframe(
@@ -2547,6 +2553,7 @@ def render_find_kols():
                 "profile_url": st.column_config.LinkColumn("Profile", display_text="Open"),
                 "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
                 "confidence": st.column_config.NumberColumn("Confidence", format="%.2f"),
+                "account_type_confidence": st.column_config.NumberColumn("Type confidence", format="%.2f"),
             },
         )
 
@@ -2564,6 +2571,30 @@ def render_find_kols():
                 mime=mime,
                 disabled=not bool(payload),
                 use_container_width=True,
+            )
+
+    if excluded_rows:
+        with st.expander(f"Filtered non-KOL accounts ({len(excluded_rows)})", expanded=False):
+            st.caption("These rows remain visible for audit and can be routed to channel, PR or brand monitoring workflows.")
+            excluded_frame = pd.DataFrame(excluded_rows)
+            excluded_columns = [
+                "name",
+                "handle",
+                "account_type",
+                "account_type_confidence",
+                "account_type_reason",
+                "profile_url",
+                "evidence_url",
+            ]
+            st.dataframe(
+                excluded_frame[[column for column in excluded_columns if column in excluded_frame.columns]],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "profile_url": st.column_config.LinkColumn("Profile", display_text="Open"),
+                    "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
+                    "account_type_confidence": st.column_config.NumberColumn("Type confidence", format="%.2f"),
+                },
             )
 
     warnings = result.get("warnings", [])
@@ -2657,6 +2688,10 @@ def render_discover_new_kols():
             "followers": row.get("followers", ""),
             "market": row.get("market", ""),
             "content_categories": row.get("content_categories", ""),
+            "account_type": row.get("account_type", "unknown"),
+            "account_type_confidence": row.get("account_type_confidence", ""),
+            "account_type_reason": row.get("account_type_reason", ""),
+            "kol_eligibility": row.get("kol_eligibility", "needs_review"),
             "candidate_source": _display_value(row.get("source_query") or row.get("source") or row.get("source_pool", "")),
             "confidence": row.get("confidence", ""),
             "observed_or_inferred": row.get("observed_or_inferred", ""),
@@ -2680,6 +2715,7 @@ def render_discover_new_kols():
             df = df[df["candidate_source"].isin(selected_sources)]
         cols = [
             "name", "handle", "profile_url", "platform", "followers", "market",
+            "account_type", "kol_eligibility", "account_type_reason",
             "content_categories", "candidate_source", "confidence",
             "observed_or_inferred", "library_context", "already_in_history",
         ]

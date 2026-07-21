@@ -1,6 +1,7 @@
 import csv
 
 from influencer_marketing_system.layer1_collection.sources.brand_kol import BrandKOLDataSource
+from influencer_marketing_system.layer1_collection.sources.account_classifier import classify_account
 from influencer_marketing_system.layer1_collection.sources.discovery_quality import summarize_profiles
 from influencer_marketing_system.layer1_collection.sources.firecrawl_kol_discovery import FirecrawlKOLDiscoverySource
 from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import InstagramFreeEnrichmentSource
@@ -13,6 +14,50 @@ from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery i
 from influencer_marketing_system.scripts.discover_kol_candidates import main as discovery_cli_main
 from influencer_marketing_system.scripts.discover_kol_candidates import load_search_result_rows
 from influencer_marketing_system.shared.models import CreatorProfile
+
+
+def test_account_classifier_distinguishes_ibd_media_and_individual_creator():
+    ibd = classify_account(
+        name="Downtown Bicycle Shop",
+        handle="downtownbicycleshop",
+        evidence_text="Local bike shop and authorized dealer. Bicycle sales and service with store hours.",
+    )
+    media = classify_account(
+        name="BikeRadar",
+        handle="bikeradar",
+        evidence_text="Cycling news and helmet review from the editorial team.",
+    )
+    creator = classify_account(
+        name="Arleigh Greenwald / BikeShopGirl",
+        handle="bikeshopgirl",
+        evidence_text="Independent cycling creator and product reviewer sharing my review.",
+    )
+
+    assert (ibd.account_type, ibd.kol_eligibility) == ("ibd_retailer", "excluded")
+    assert (media.account_type, media.kol_eligibility) == ("media_publisher", "excluded")
+    assert (creator.account_type, creator.kol_eligibility) == ("creator", "eligible")
+
+
+def test_account_classifier_requires_commerce_evidence_for_bike_shop_metaphor():
+    retailer = classify_account(
+        name="Jenson USA",
+        handle="jensonusabicycles",
+        evidence_text=(
+            "America's Bike Shop with the largest selection. We carry bikes and accessories. "
+            "Call or text our Gear Advisor."
+        ),
+    )
+    person_led = classify_account(
+        name="Spin with Jim",
+        handle="spinwithjim",
+        evidence_text=(
+            "Join Jim for honest reviews. Think of us as your friendly neighbourhood bike shop, "
+            "but with a side of humour."
+        ),
+    )
+
+    assert (retailer.account_type, retailer.kol_eligibility) == ("ibd_retailer", "excluded")
+    assert (person_led.account_type, person_led.kol_eligibility) == ("creator", "eligible")
 
 
 def test_skill_discovery_extracts_instagram_handles_and_excludes_official_accounts(tmp_path):

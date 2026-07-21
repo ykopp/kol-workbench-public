@@ -172,6 +172,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.use_ddgs = fetcher is None if use_ddgs is None else use_ddgs
         self.last_query_diagnostics: list[dict[str, Any]] = []
         self.last_evidence_links: dict[str, list[str]] = {}
+        self.last_excluded_profiles: list[CreatorProfile] = []
 
     def search(
         self,
@@ -215,6 +216,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         query_keys_by_index: dict[int, set[str]] = {}
         self.last_query_diagnostics = []
         self.last_evidence_links = {}
+        self.last_excluded_profiles = []
 
         for index, query in enumerate(queries, start=1):
             query_diag: dict[str, Any] = {
@@ -266,7 +268,6 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             profile = self.evidence_parser._merge_evidence(key, rows, target_market=market)
             if not profile:
                 continue
-            viable_keys.add(key)
             self.last_evidence_links[profile.creator_id] = list(
                 dict.fromkeys(row.evidence_url for row in rows if row.evidence_url)
             )
@@ -276,7 +277,11 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 profile.bio = f"{profile.bio} | discovery: public web search"
             else:
                 profile.bio = "discovery: public web search"
-            profiles.append(profile)
+            if profile.kol_eligibility == "excluded":
+                self.last_excluded_profiles.append(profile)
+            else:
+                viable_keys.add(key)
+                profiles.append(profile)
 
         profiles.sort(key=lambda p: (p.confidence, bool(p.profile_url), p.name), reverse=True)
         for row in self.last_query_diagnostics:
@@ -295,6 +300,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
     ) -> list[CreatorProfile]:
         evidence_by_key: dict[str, list[DiscoveryEvidence]] = {}
         self.last_evidence_links = {}
+        self.last_excluded_profiles = []
         for result in results:
             if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
                 continue
@@ -326,7 +332,10 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 )
                 profile.source = source_label
                 profile.confidence = max(profile.confidence, 0.60 if profile.profile_url else profile.confidence)
-                profiles.append(profile)
+                if profile.kol_eligibility == "excluded":
+                    self.last_excluded_profiles.append(profile)
+                else:
+                    profiles.append(profile)
         profiles.sort(key=lambda p: (p.confidence, bool(p.profile_url), p.name), reverse=True)
         return profiles[:max_results]
 

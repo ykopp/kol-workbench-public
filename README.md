@@ -46,7 +46,7 @@ streamlit run influencer_marketing_system/app.py
 
 系统现已支持 YouTube、TikTok 和 Instagram 的公开候选发现：
 
-1. YouTube 首页搜索使用免费的 `yt-dlp` 公开视频搜索，同时保留频道主页与具体视频证据，不需要 API key。
+1. YouTube 首页搜索使用免费的 `yt-dlp` 公开视频搜索，并在有限预算内补充公开频道简介与订阅量，同时保留频道主页和具体视频证据，不需要 API key。
 2. Instagram/TikTok 首页搜索使用免费的 `ddgs` 与公开搜索结果页；只运行用户填写的主题和市场词，默认最多 6 条查询。
 3. 可导入浏览器或其他搜索工具导出的 CSV/TSV 搜索结果。
 4. 可选使用用户自己的 Firecrawl 云端密钥，或自己部署的 Firecrawl 服务。
@@ -54,6 +54,17 @@ streamlit run influencer_marketing_system/app.py
 6. 相同首页搜索缓存 24 小时，减少重复访问和免费搜索限流。
 
 这项能力覆盖 YouTube 公开视频搜索，以及公开网页可检索到的 TikTok/Instagram 证据，不等同于任何平台的官方完整索引。平台未公开、需要登录、受地区限制或未被搜索引擎收录的账号可能无法发现；粉丝量、受众地域和内容表现仍需人工或合规数据源复核。
+
+### 当前找 KOL 的逻辑
+
+1. 将用户填写的产品或创作者主题拆成最多 5 个关键词组，并结合目标市场生成最多 12 条有界查询。
+2. YouTube 使用 `yt-dlp` 公开视频搜索；Instagram/TikTok 使用免费公开网页搜索或用户导入的搜索结果。
+3. 只接受结果标题或摘要中确实出现主题证据的记录，搜索词本身不算证据。
+4. 从结果中提取频道或账号主页，并按主页、handle 和平台去重；具体视频或帖子作为 evidence URL 保留。
+5. 根据公开名称、handle、标题和摘要区分 `creator`、`ibd_retailer`、`brand`、`media_publisher`、`organization` 和 `unknown`。
+6. KOL 主名单默认排除明确的 IBD、品牌、媒体和机构账号；被排除对象仍在页面和 diagnostics JSON 中保留分类原因，便于审计或转到渠道/PR 工作流。
+7. `unknown` 表示公开证据不足以确认个人身份，会保留为 `needs_review`，不会被描述为已确认个人 KOL。
+8. 最终导出 CSV/TSV，并且只有 KOL 主名单会写入 discovery pool；评分前仍需补充粉丝、受众地域、近期内容和品牌安全证据。
 
 示例命令：
 

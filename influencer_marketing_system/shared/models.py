@@ -31,6 +31,12 @@ class CreatorProfile:
     brand_relationship: str = ""  # "existing", "competitor_collab", "none"
     collab_brand_list: List[str] = field(default_factory=list)
 
+    # Account identity classification
+    account_type: str = "unknown"  # creator / ibd_retailer / brand / media_publisher / organization / unknown
+    account_type_confidence: float = 0.0
+    account_type_reason: str = ""
+    kol_eligibility: str = "needs_review"  # eligible / needs_review / excluded
+
     # Data metadata
     collected_at: str = ""
     source: str = ""
@@ -70,12 +76,13 @@ class CreatorProfile:
         bool_value = data.get("is_brand_collab")
         if isinstance(bool_value, str):
             data["is_brand_collab"] = bool_value.strip().lower() in {"true", "1", "yes", "y"}
-        confidence = data.get("confidence")
-        if confidence not in ("", None) and not isinstance(confidence, float):
-            try:
-                data["confidence"] = float(confidence)
-            except ValueError:
-                data["confidence"] = 0.0
+        for float_field in ("confidence", "account_type_confidence"):
+            value = data.get(float_field)
+            if value not in ("", None) and not isinstance(value, float):
+                try:
+                    data[float_field] = float(value)
+                except ValueError:
+                    data[float_field] = 0.0
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 

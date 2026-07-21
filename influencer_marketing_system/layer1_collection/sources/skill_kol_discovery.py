@@ -26,6 +26,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from influencer_marketing_system.shared.models import ContentMetric, CreatorProfile
 from influencer_marketing_system.shared.utils import classify_content_type, clean_text, extract_handle, normalize_url, parse_compact_number
+from .account_classifier import classify_account
 from .base import BaseDataSource
 
 
@@ -175,6 +176,10 @@ class DiscoveryEvidence:
     observed_or_inferred: str = "Inferred"
     categories: set[str] = field(default_factory=set)
     brands: set[str] = field(default_factory=set)
+    account_type: str = "unknown"
+    account_type_confidence: float = 0.0
+    account_type_reason: str = ""
+    kol_eligibility: str = "needs_review"
 
 
 class SkillKOLDiscoverySource(BaseDataSource):
@@ -186,6 +191,7 @@ class SkillKOLDiscoverySource(BaseDataSource):
         self.kol_pr_dir = Path(kol_pr_dir) if kol_pr_dir else _KOL_PR_DIR
         self.official_handles = OFFICIAL_HANDLES | self._load_official_handles()
         self.excluded_handles = self.official_handles | NON_CREATOR_HANDLES
+        self.last_excluded_profiles: list[CreatorProfile] = []
 
     def search(
         self,
@@ -215,6 +221,7 @@ class SkillKOLDiscoverySource(BaseDataSource):
         """Return creator profiles from prior KOL workflow artifacts."""
         platform = platform.lower()
         candidates: dict[str, list[DiscoveryEvidence]] = defaultdict(list)
+        self.last_excluded_profiles = []
 
         for evidence in self._iter_evidence_rows(platform=platform):
             key = self._dedupe_key(evidence)
@@ -225,7 +232,11 @@ class SkillKOLDiscoverySource(BaseDataSource):
         profiles: list[CreatorProfile] = []
         for key, rows in candidates.items():
             profile = self._merge_evidence(key, rows, target_market=market)
-            if profile:
+            if not profile:
+                continue
+            if profile.kol_eligibility == "excluded":
+                self.last_excluded_profiles.append(profile)
+            else:
                 profiles.append(profile)
 
         profiles.sort(key=lambda p: (p.confidence, bool(p.profile_url), p.name), reverse=True)
@@ -360,6 +371,14 @@ class SkillKOLDiscoverySource(BaseDataSource):
         if not creator_name:
             creator_name = self._name_from_title(title)
 
+        identity_key = inferred_handle.lower().lstrip("@")
+        classification = classify_account(
+            name=creator_name,
+            handle=inferred_handle,
+            evidence_text=text,
+            known_brand_or_official=identity_key in self.excluded_handles,
+        )
+
         return DiscoveryEvidence(
             platform=platform,
             creator_name=clean_text(creator_name, 120),
@@ -374,6 +393,10 @@ class SkillKOLDiscoverySource(BaseDataSource):
             observed_or_inferred=observed_or_inferred,
             categories=categories,
             brands=brands,
+            account_type=classification.account_type,
+            account_type_confidence=classification.confidence,
+            account_type_reason=classification.reason,
+            kol_eligibility=classification.kol_eligibility,
         )
 
     def _merge_evidence(
@@ -382,7 +405,6 @@ class SkillKOLDiscoverySource(BaseDataSource):
         rows: list[DiscoveryEvidence],
         target_market: str,
     ) -> Optional[CreatorProfile]:
-        rows = [r for r in rows if not self._is_official(r)]
         if not rows:
             return None
         best = max(rows, key=lambda r: (bool(r.profile_url), r.confidence, len(r.title)))
@@ -393,6 +415,25 @@ class SkillKOLDiscoverySource(BaseDataSource):
 
         categories = sorted({c for r in rows for c in r.categories})
         brands = sorted({b for r in rows for b in r.brands})
+        strongest_classification = max(
+            rows,
+            key=lambda row: (
+                row.account_type_confidence,
+                row.account_type != "unknown",
+                row.kol_eligibility == "excluded",
+            ),
+        )
+        account_type = strongest_classification.account_type
+        classified_rows = [row for row in rows if row.account_type == account_type]
+        account_type_confidence = max(row.account_type_confidence for row in classified_rows)
+        account_type_reason = next(
+            (row.account_type_reason for row in classified_rows if row.account_type_reason),
+            "",
+        )
+        kol_eligibility = {
+            "creator": "eligible",
+            "unknown": "needs_review",
+        }.get(account_type, "excluded")
         market = best.market or target_market
         if target_market and target_market.lower() != "global" and best.market in {"", "Global"}:
             market = f"{target_market} / Needs Review"
@@ -427,6 +468,10 @@ class SkillKOLDiscoverySource(BaseDataSource):
             is_brand_collab=False,
             brand_relationship=relationship,
             collab_brand_list=brands,
+            account_type=account_type,
+            account_type_confidence=account_type_confidence,
+            account_type_reason=account_type_reason,
+            kol_eligibility=kol_eligibility,
             collected_at=datetime.now().isoformat(),
             source=f"skill_kol_discovery:{best.source_file}",
             confidence=round(confidence, 2),
@@ -452,12 +497,6 @@ class SkillKOLDiscoverySource(BaseDataSource):
         if evidence.evidence_url:
             return f"{evidence.platform}:evidence:{evidence.evidence_url.lower()}"
         return ""
-
-    def _is_official(self, evidence: DiscoveryEvidence) -> bool:
-        handle = evidence.handle.lower().lstrip("@")
-        name = evidence.creator_name.lower().strip("@")
-        obvious_business_handle = bool(re.search(r"(?:official|store|shop)(?:$|[._-])", handle))
-        return handle in self.excluded_handles or name in self.excluded_handles or obvious_business_handle
 
     def _load_official_handles(self) -> set[str]:
         path = self.kol_pr_dir / "account_map.csv"
