@@ -31,7 +31,8 @@ def _teammate_clone(tmp_path):
     _git(seed, "commit", "-m", "initial")
     _git(seed, "remote", "add", "origin", str(remote))
     _git(seed, "push", "-u", "origin", "main")
-    _git(tmp_path, "clone", str(remote), str(teammate))
+    _git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    _git(tmp_path, "clone", "--branch", "main", str(remote), str(teammate))
     return seed, teammate
 
 
