@@ -31,6 +31,20 @@ Run tests:
 python3 -m pytest -q influencer_marketing_system/tests
 ```
 
+## Team Updates
+
+Close the running app before updating. Existing Git clones can update once with:
+
+```bash
+git pull --ff-only origin main
+```
+
+After that, macOS users can double-click `update.command`, and Windows users can
+double-click `update_windows.bat`. Both wrappers run `scripts/update_workbench.py`,
+which requires a clean `main` checkout and performs only a fast-forward merge from
+`origin/main`. Ignored local runtime data remains untouched. A ZIP download must be
+replaced with a proper Git clone before one-click updates can work.
+
 ## Data Roots
 
 By default, the system writes to:
@@ -262,6 +276,38 @@ Run the app:
 ```bash
 streamlit run influencer_marketing_system/app.py
 ```
+
+The `Find KOLs` page supports an optional `Target profile`:
+
+- creator type and explicit public creator age
+- audience-age and gender-focus content proxies
+- audience interests and content language
+- follower range
+- `Rank all` or strict `Evidence only` handling
+
+Use `Rank all` for discovery. Missing age, audience, language, or follower evidence
+stays visible in `target_unknown_fields`; it is not scored as poor performance.
+Use `Evidence only` only when a smaller fully evidenced shortlist is required.
+
+CLI example:
+
+```bash
+python3 -m influencer_marketing_system.scripts.team_quickstart \
+  --platform instagram \
+  --market "North America" \
+  --topic "urban cycling, e-bike safety" \
+  --creator-type commuter \
+  --audience-interests "urban commuting,e-bike" \
+  --content-language english \
+  --follower-min 10000 \
+  --follower-max 250000 \
+  --targeting-mode rank_all
+```
+
+Targeting fields are included in the cache key, diagnostics JSON, CSV/TSV exports,
+and persisted discovery candidates. Creator age is never inferred from appearance;
+audience targeting remains a public-content proxy until platform analytics or
+creator media-kit evidence is added.
 
 Useful UI checks:
 

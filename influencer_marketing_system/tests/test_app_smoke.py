@@ -750,9 +750,31 @@ def test_find_kols_youtube_offline_demo_renders_shortlist():
     assert set(shortlist["platform"]) == {"youtube"}
     assert set(shortlist["account_type"]) == {"creator"}
     assert set(shortlist["kol_eligibility"]) == {"eligible"}
+    assert "target_match_status" not in shortlist.columns
     assert all(shortlist["profile_url"].str.startswith("https://www.youtube.com/@"))
     assert any("Simulation only" in warning.value for warning in at.warning)
     assert len(at.get("download_button")) == 2
+
+
+def test_find_kols_target_profile_keeps_unknown_age_visible():
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run()
+
+    creator_type = next(widget for widget in at.multiselect if widget.label == "Creator type")
+    creator_age = next(widget for widget in at.selectbox if widget.label == "Creator age")
+    creator_type.set_value(["Reviewer"])
+    creator_age.set_value("25-34")
+    demo_button = next(widget for widget in at.button if widget.label == "Offline demo")
+    demo_button.click()
+    at.run()
+
+    assert not at.exception
+    shortlist = at.dataframe[0].value
+    assert set(shortlist["target_match_status"]) == {"partial_match"}
+    assert all(shortlist["target_match_score"] == 100.0)
+    assert all(shortlist["target_evidence_coverage"] == 50.0)
+    assert all(shortlist["target_unknown_fields"].str.contains("creator_age"))
 
 
 def test_find_kols_renders_filtered_non_kol_audit_table():

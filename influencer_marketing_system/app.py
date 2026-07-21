@@ -1649,6 +1649,7 @@ def execute_team_quick_search(
     max_results: int = 20,
     max_queries: int = 6,
     simulate: bool = False,
+    targeting: dict | None = None,
 ) -> dict:
     """Run the bounded free-search workflow used by the team-facing page."""
     from influencer_marketing_system.scripts.team_quickstart import run_team_quick_search
@@ -1663,6 +1664,7 @@ def execute_team_quick_search(
         output_dir=_REPORTS_DIR / "team_shortlists",
         simulate=simulate,
         persist_candidates=not simulate,
+        targeting=targeting,
     ).to_dict()
 
 
@@ -2477,6 +2479,52 @@ def render_find_kols():
             max_results = st.select_slider("Shortlist size", options=[10, 20, 30, 50], value=20)
         with st.expander("Search depth", expanded=False):
             max_queries = st.select_slider("Public search queries", options=[4, 6, 8, 10, 12], value=6)
+        with st.expander("Target profile", expanded=False):
+            t1, t2, t3 = st.columns(3)
+            with t1:
+                creator_types = st.multiselect(
+                    "Creator type",
+                    ["Reviewer", "Commuter", "Athlete", "Coach", "Lifestyle", "Tech"],
+                )
+                creator_age = st.selectbox(
+                    "Creator age",
+                    ["Any", "18-24", "25-34", "35-44", "45-54", "55+"],
+                    help="Only explicit public text is accepted as age evidence; appearance is never used.",
+                )
+            with t2:
+                audience_age = st.selectbox(
+                    "Audience age",
+                    ["Any", "18-24", "25-34", "35-44", "45-54", "55+"],
+                    help="Public content signals are a proxy, not platform audience analytics.",
+                )
+                audience_focus = st.selectbox(
+                    "Audience focus",
+                    ["Any", "Women", "Men", "All genders"],
+                )
+            with t3:
+                content_language = st.selectbox(
+                    "Content language",
+                    ["Any", "English", "Spanish", "French"],
+                )
+                audience_interests = st.text_input(
+                    "Audience interests",
+                    value="",
+                    placeholder="urban commuting, e-bike, road safety",
+                )
+            follower_filter = st.toggle("Limit follower size", value=False)
+            follower_range = st.select_slider(
+                "Follower range",
+                options=[0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000],
+                value=(10_000, 500_000),
+                disabled=not follower_filter,
+            )
+            targeting_mode = st.radio(
+                "Targeting mode",
+                options=["Rank all", "Evidence only"],
+                index=0,
+                horizontal=True,
+                help="Evidence only keeps candidates whose selected fields are all supported by public evidence.",
+            )
         action_col, demo_col = st.columns([2, 1])
         with action_col:
             run_search = st.form_submit_button("Find KOLs", type="primary", use_container_width=True)
@@ -2493,6 +2541,21 @@ def render_find_kols():
                     max_results=int(max_results),
                     max_queries=int(max_queries),
                     simulate=run_demo,
+                    targeting={
+                        "creator_types": [value.lower() for value in creator_types],
+                        "creator_age_band": "" if creator_age == "Any" else creator_age,
+                        "audience_age_band": "" if audience_age == "Any" else audience_age,
+                        "audience_focus": (
+                            "" if audience_focus == "Any" else audience_focus.lower().replace(" ", "_")
+                        ),
+                        "audience_interests": audience_interests,
+                        "content_language": (
+                            "" if content_language == "Any" else content_language.lower()
+                        ),
+                        "follower_min": follower_range[0] if follower_filter else None,
+                        "follower_max": follower_range[1] if follower_filter else None,
+                        "mode": "evidence_only" if targeting_mode == "Evidence only" else "rank_all",
+                    },
                 )
             except Exception as exc:
                 st.error(f"Search failed: {str(exc)[:300]}")
@@ -2509,15 +2572,42 @@ def render_find_kols():
     evidence_count = sum(1 for row in rows if row.get("evidence_type") == "content")
     confirmed_creators = sum(1 for row in rows if row.get("account_type") == "creator")
     needs_review = sum(1 for row in rows if row.get("kol_eligibility") == "needs_review")
-    mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
-    metric_grid(
-        [
-            ("KOL Candidates", str(len(rows)), "Creator or manual-review profiles"),
-            ("Confirmed Creators", str(confirmed_creators), "Public creator evidence found"),
-            ("Needs Review", str(needs_review), "Individual identity not yet confirmed"),
-            ("Filtered Non-KOL", str(len(excluded_rows)), "IBD, brand, media or organization"),
-        ]
+    targeting = result.get("targeting") or {}
+    targeting_active = any(
+        bool(targeting.get(field))
+        for field in (
+            "creator_types",
+            "creator_age_band",
+            "audience_age_band",
+            "audience_focus",
+            "audience_interests",
+            "content_language",
+        )
+    ) or targeting.get("follower_min") is not None or targeting.get("follower_max") is not None
+    target_matches = sum(
+        1 for row in rows if row.get("target_match_status") in {"matched", "partial_match"}
     )
+    evidence_complete = sum(1 for row in rows if row.get("target_match_status") == "matched")
+    mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
+    cards = [
+        ("KOL Candidates", str(len(rows)), "Creator or manual-review profiles"),
+        (
+            "Target Fit" if targeting_active else "Confirmed Creators",
+            str(target_matches if targeting_active else confirmed_creators),
+            "Matched or partial public evidence"
+            if targeting_active
+            else "Public creator evidence found",
+        ),
+        (
+            "Evidence Complete" if targeting_active else "Needs Review",
+            str(evidence_complete if targeting_active else needs_review),
+            "All selected target fields verified"
+            if targeting_active
+            else "Individual identity not yet confirmed",
+        ),
+        ("Filtered Non-KOL", str(len(excluded_rows)), "IBD, brand, media or organization"),
+    ]
+    metric_grid(cards)
     st.caption(f"Source: {mode_label} · Content evidence: {evidence_count}/{len(rows)} · No paid API required")
 
     if is_demo:
@@ -2526,14 +2616,30 @@ def render_find_kols():
         st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
     else:
         st.info("The primary shortlist excludes classified IBD, brand, media and organization accounts.")
+    if targeting_active:
+        st.caption(
+            "Target ranking uses public evidence only; unknown age or audience fields remain visible as unknown."
+        )
 
     if rows:
         frame = pd.DataFrame(rows)
+        targeting_columns = (
+            [
+                "target_match_status",
+                "target_match_score",
+                "target_evidence_coverage",
+                "target_match_reasons",
+                "target_unknown_fields",
+            ]
+            if targeting_active
+            else []
+        )
         visible_columns = [
             "name",
             "handle",
             "platform",
             "market",
+            *targeting_columns,
             "profile_url",
             "evidence_url",
             "evidence_type",
@@ -2554,6 +2660,8 @@ def render_find_kols():
                 "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
                 "confidence": st.column_config.NumberColumn("Confidence", format="%.2f"),
                 "account_type_confidence": st.column_config.NumberColumn("Type confidence", format="%.2f"),
+                "target_match_score": st.column_config.NumberColumn("Target fit", format="%.1f"),
+                "target_evidence_coverage": st.column_config.NumberColumn("Target evidence", format="%.1f%%"),
             },
         )
 
@@ -2692,6 +2800,11 @@ def render_discover_new_kols():
             "account_type_confidence": row.get("account_type_confidence", ""),
             "account_type_reason": row.get("account_type_reason", ""),
             "kol_eligibility": row.get("kol_eligibility", "needs_review"),
+            "target_match_status": row.get("target_match_status", ""),
+            "target_match_score": row.get("target_match_score", ""),
+            "target_evidence_coverage": row.get("target_evidence_coverage", ""),
+            "target_match_reasons": row.get("target_match_reasons", ""),
+            "target_unknown_fields": row.get("target_unknown_fields", ""),
             "candidate_source": _display_value(row.get("source_query") or row.get("source") or row.get("source_pool", "")),
             "confidence": row.get("confidence", ""),
             "observed_or_inferred": row.get("observed_or_inferred", ""),
@@ -2716,6 +2829,8 @@ def render_discover_new_kols():
         cols = [
             "name", "handle", "profile_url", "platform", "followers", "market",
             "account_type", "kol_eligibility", "account_type_reason",
+            "target_match_status", "target_match_score", "target_evidence_coverage",
+            "target_match_reasons", "target_unknown_fields",
             "content_categories", "candidate_source", "confidence",
             "observed_or_inferred", "library_context", "already_in_history",
         ]

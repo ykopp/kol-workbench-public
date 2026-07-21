@@ -81,6 +81,33 @@ def test_merge_dedupe_preserves_existing_fields_and_accumulates_metadata():
     assert row["needs_review"] is True
 
 
+def test_merge_dedupe_refreshes_targeting_snapshot():
+    rows = merge_dedupe_kol_records(
+        [
+            {
+                "creator_id": "creator_1",
+                "name": "Creator One",
+                "platform": "youtube",
+                "target_match_status": "matched",
+                "target_match_score": 100.0,
+                "targeting_summary": "creator_type=reviewer",
+            },
+            {
+                "creator_id": "creator_1",
+                "name": "Creator One",
+                "platform": "youtube",
+                "target_match_status": "not_requested",
+                "target_match_score": "",
+                "targeting_summary": "",
+            },
+        ]
+    )
+
+    assert rows[0]["target_match_status"] == "not_requested"
+    assert rows[0]["target_match_score"] == ""
+    assert rows[0]["targeting_summary"] == ""
+
+
 def test_merge_dedupe_matches_platform_name_when_ids_and_urls_are_missing():
     rows = merge_dedupe_kol_records(
         [
