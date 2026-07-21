@@ -359,6 +359,10 @@ class SkillKOLDiscoverySource(BaseDataSource):
         inferred_handle = self._clean_handle(handle) or self._clean_handle(extract_handle(profile_url, platform))
         if not inferred_handle:
             inferred_handle = self._first_at_handle(text)
+        if inferred_handle and platform == "instagram":
+            profile_url = f"https://www.instagram.com/{inferred_handle}/"
+        elif inferred_handle and platform == "tiktok":
+            profile_url = f"https://www.tiktok.com/@{inferred_handle}"
         if inferred_handle and inferred_handle.lower() in self.excluded_handles:
             creator_name = creator_name or inferred_handle
 

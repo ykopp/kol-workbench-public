@@ -20,6 +20,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from influencer_marketing_system.layer1_collection.sources.discovery_quality import summarize_profiles
+from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
+    InstagramFreeEnrichmentSource,
+)
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import (
     LiveWebKOLDiscoverySource,
     SUPPORTED_PUBLIC_WEB_PLATFORMS,
@@ -388,7 +391,7 @@ def _discover_youtube_profiles(
 def _cache_key(platform: str, market: str, topic: str, max_queries: int, max_results: int) -> str:
     payload = json.dumps(
         {
-            "schema_version": 2,
+            "schema_version": 3,
             "platform": platform,
             "market": market,
             "topic": parse_topic_terms(topic),
@@ -434,7 +437,11 @@ def _shortlist_rows(
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for profile in profiles:
-        links = evidence_links.get(profile.creator_id, [])
+        links = [
+            link
+            for link in evidence_links.get(profile.creator_id, [])
+            if not _social_evidence_author_mismatch(profile, link)
+        ]
         evidence_url = links[0] if links else profile.profile_url
         is_content_evidence = (
             "/reel/" in evidence_url
@@ -474,6 +481,25 @@ def _shortlist_rows(
             }
         )
     return rows
+
+
+def _social_evidence_author_mismatch(profile: CreatorProfile, evidence_url: str) -> bool:
+    """Reject social evidence that explicitly belongs to a different handle."""
+    if profile.platform not in {"instagram", "tiktok"} or not profile.handle:
+        return False
+    evidence_handle = extract_handle(evidence_url, profile.platform)
+    return bool(evidence_handle and evidence_handle.lower() != profile.handle.lstrip("@").lower())
+
+
+def _evidence_author_mismatch_count(
+    profiles: list[CreatorProfile],
+    evidence_links: dict[str, list[str]],
+) -> int:
+    return sum(
+        _social_evidence_author_mismatch(profile, link)
+        for profile in profiles
+        for link in evidence_links.get(profile.creator_id, [])
+    )
 
 
 def _profiles_from_rows(rows: list[dict[str, Any]]) -> list[CreatorProfile]:
@@ -594,6 +620,24 @@ def run_team_quick_search(
                     warnings.append(f"{len(errors)} public search queries failed or timed out")
             evidence_links = source.last_evidence_links
             excluded_profiles = source.last_excluded_profiles
+            if platform == "instagram" and not simulate and search_results is None and profiles:
+                instagram_enricher = InstagramFreeEnrichmentSource(max_profiles=min(max_results, 20))
+                profiles = instagram_enricher.enrich_profiles_public(profiles)
+                diagnostics["instagram_public_metadata"] = instagram_enricher.last_summary
+                newly_excluded = [profile for profile in profiles if profile.kol_eligibility == "excluded"]
+                if newly_excluded:
+                    profiles = [profile for profile in profiles if profile.kol_eligibility != "excluded"]
+                    excluded_profiles.extend(newly_excluded)
+                diagnostics["instagram_public_metadata"]["newly_excluded_non_kol_count"] = len(
+                    newly_excluded
+                )
+        mismatch_count = _evidence_author_mismatch_count(
+            [*profiles, *excluded_profiles],
+            evidence_links,
+        )
+        diagnostics["evidence_author_mismatch_filtered_count"] = mismatch_count
+        if mismatch_count:
+            warnings.append(f"Filtered {mismatch_count} evidence links owned by a different account")
         rows = _shortlist_rows(profiles, evidence_links, source_mode, generated_at)
         excluded_rows = _shortlist_rows(excluded_profiles, evidence_links, source_mode, generated_at)
         diagnostics["account_type_breakdown"] = dict(
