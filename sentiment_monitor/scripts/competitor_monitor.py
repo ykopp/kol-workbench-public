@@ -247,6 +247,7 @@ def search_facebook_ads(query, access_token=None, limit=10):
         if resp.status_code == 200:
             data = resp.json()
             data["_method"] = "api"
+            data["method"] = "api"
             return data
         error_body = resp.json()
         error_msg = error_body.get("error", {}).get("message", "")
@@ -377,6 +378,17 @@ def run_page_snapshot(base_dir):
             with open(diff_path, "w", encoding="utf-8") as f:
                 json.dump(diffs, f, ensure_ascii=False, indent=2)
             print(f"[Competitor] {len(diffs)} page changes detected! → {diff_path}")
+            diffs_by_brand = {diff["brand"]: diff for diff in diffs}
+            for snapshot in snapshots:
+                diff = diffs_by_brand.get(snapshot.get("brand"))
+                if diff:
+                    snapshot.update({
+                        "change_detected": True,
+                        "change_detected_at": diff["change_detected_at"],
+                        "previous_hash": diff["prev_hash"],
+                    })
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(snapshots, f, ensure_ascii=False, indent=2)
 
     print(f"[Competitor] Page snapshot complete. {len(snapshots)} pages → {out_path}")
     return snapshots

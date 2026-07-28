@@ -128,23 +128,50 @@ def collect_sources(base_dir, run_id, days, web_source, search_results_file):
     }
 
 
-def write_run_summary(base_dir, run_id, mode, days, sources, now=None):
+def _pipeline_status(sources, stages):
+    core_failures = {
+        name for name in ("scoring", "persistence", "report")
+        if stages.get(name, {}).get("status") == "failed"
+    }
+    if core_failures & {"scoring", "report"}:
+        return "failed", 1
+    if "persistence" in core_failures:
+        return "partial", 1
+    degraded_sources = any(
+        status.get("status") not in ("success", "empty") for status in sources.values()
+    )
+    degraded_stages = any(
+        status.get("status") in ("failed", "partial") for status in stages.values()
+    )
+    return ("partial", 0) if degraded_sources or degraded_stages else ("success", 0)
+
+
+def write_run_summary(base_dir, run_id, mode, days, sources, now=None, stages=None):
     ended_at = now or datetime.now(timezone.utc)
     ended_at = ended_at.replace(tzinfo=timezone.utc) if ended_at.tzinfo is None else ended_at.astimezone(timezone.utc)
     warnings = []
+    stages = dict(stages or {})
     for name, status in sources.items():
-        if status["status"] != "success":
-            warnings.append(f"{name}: {status['status']} ({status.get('error') or 'no fresh mentions'})")
-        elif not status["fresh_count"]:
+        source_status = status.get("status", "unknown")
+        if source_status not in ("success", "empty"):
+            warnings.append(f"{name}: {source_status} ({status.get('error') or 'no fresh mentions'})")
+        elif source_status == "success" and not status.get("fresh_count"):
             warnings.append(f"{name}: success reported with zero fresh mentions")
+    for name, stage in stages.items():
+        if stage.get("status") in ("failed", "partial"):
+            warnings.append(f"{name}: {stage.get('status')} ({stage.get('error') or 'stage degraded'})")
+    pipeline_status, exit_code = _pipeline_status(sources, stages)
     summary = {
         "run_id": run_id,
         "mode": mode,
+        "status": pipeline_status,
+        "exit_code": exit_code,
         "window_days": days,
         "window_start": (ended_at - timedelta(days=days)).isoformat(),
         "window_end": ended_at.isoformat(),
         "generated_at": ended_at.isoformat(),
         "sources": sources,
+        "stages": stages,
         "quality_warnings": warnings,
     }
     path = base_dir / "data" / "processed" / "latest_run_summary.json"
@@ -158,14 +185,16 @@ def write_run_summary(base_dir, run_id, mode, days, sources, now=None):
 def run_persist(base_dir, scored_result, mode):
     """Persist scored mentions to SQLite for trend analysis."""
     if not SQLITE_AVAILABLE:
-        return
+        return {"status": "failed", "error": "SQLite module is unavailable"}
     try:
         init_db(base_dir)
         upsert_mentions(scored_result.get("mentions", []), scored_result.get("run_id", ""), base_dir)
         record_run(scored_result.get("run_id", ""), mode, scored_result, base_dir)
         save_trend_snapshot(scored_result.get("mentions", []), base_dir)
+        return {"status": "success", "error": None}
     except Exception as e:
         log(f"Persistence failed (non-blocking): {e}", "DB")
+        return {"status": "failed", "error": str(e)}
 
 
 def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, run_id=None, write_summary_file=True, now=None):
@@ -202,26 +231,34 @@ def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, ru
 
     # Step 5: Score
     log("Step: Scoring all mentions", "SCORE")
-    scored = {"total": 0, "mentions": [], "run_id": ""}
+    stages = {}
+    scored = {"total": 0, "mentions": [], "run_id": run_id}
     try:
-        scored = score_and_save(base_dir, days=days, now=window_now)
+        scored = score_and_save(base_dir, days=days, now=window_now, run_id=run_id)
+        stages["scoring"] = {"status": "success", "error": None}
         log(f"  Scored: {scored['total']} mentions (after dedup)", "SCORE")
     except Exception as e:
+        stages["scoring"] = {"status": "failed", "error": str(e)}
         log(f"  Scoring failed: {e}", "SCORE")
 
     # Step 5.5: Persist to SQLite
     log("Step: Persisting to SQLite", "DB")
-    run_persist(base_dir, scored, "weekly")
+    if stages["scoring"]["status"] == "success":
+        stages["persistence"] = run_persist(base_dir, scored, "weekly")
+    else:
+        stages["persistence"] = {"status": "skipped", "error": "scoring failed"}
 
     # Step 6: Weekly report
     log("Step: Generating weekly report", "REPORT")
     result = {"total": 0}
     try:
         from generate_weekly_report import generate_report
-        result = generate_report(base_dir, days=days, now=window_now)
+        result = generate_report(base_dir, days=days, now=window_now, run_id=run_id)
+        stages["report"] = {"status": "success", "error": None}
         log(f"  Report: {result['total']} mentions, "
             f"P:{result['positive_pct']}% N:{result['neutral_pct']}% Neg:{result['negative_pct']}%", "REPORT")
     except Exception as e:
+        stages["report"] = {"status": "failed", "error": str(e)}
         log(f"  Report generation failed: {e}", "REPORT")
 
     # Phase 4: Crawl4AI enhancement
@@ -250,7 +287,13 @@ def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, ru
     log(f"Weekly pipeline complete: {scored.get('total', 0)} mentions", "WEEKLY")
     log("=" * 60, "WEEKLY")
     if write_summary_file:
-        write_run_summary(base_dir, run_id, "weekly", days, sources, now=window_now)
+        summary = write_run_summary(base_dir, run_id, "weekly", days, sources, now=window_now, stages=stages)
+        result.update({
+            "run_id": run_id,
+            "pipeline_status": summary["status"],
+            "exit_code": summary["exit_code"],
+            "stages": stages,
+        })
     return result
 
 
@@ -283,6 +326,7 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
     run_id = run_id or make_run_id()
     window_now = now or datetime.now(timezone.utc)
     sources = collect_sources(base_dir, run_id, days, web_source, search_results_file) if collect_data else {}
+    stages = {}
 
     # Website monitoring (new)
     website_results = []
@@ -290,20 +334,27 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
         from collect_competitor_website import collect as collect_website
         log("Step: Competitor Website Monitor", "WEBSITE")
         website_results = collect_website(base_dir)
+        stages["website_monitor"] = {"status": "success", "error": None}
         log(f"  Website monitoring: {len(website_results)} competitors scanned", "WEBSITE")
     except Exception as e:
+        stages["website_monitor"] = {"status": "partial", "error": str(e)}
         log(f"  Website monitoring failed (non-blocking): {e}", "WEBSITE")
 
     # Score
-    scored = {"total": 0, "mentions": [], "run_id": ""}
+    scored = {"total": 0, "mentions": [], "run_id": run_id}
     try:
-        scored = score_and_save(base_dir, days=days, now=window_now)
+        scored = score_and_save(base_dir, days=days, now=window_now, run_id=run_id)
+        stages["scoring"] = {"status": "success", "error": None}
         log(f"  Scored: {scored['total']} mentions", "BIWEEKLY")
     except Exception as e:
+        stages["scoring"] = {"status": "failed", "error": str(e)}
         log(f"  Scoring failed: {e}", "BIWEEKLY")
 
     # Persist
-    run_persist(base_dir, scored, "biweekly")
+    if stages["scoring"]["status"] == "success":
+        stages["persistence"] = run_persist(base_dir, scored, "biweekly")
+    else:
+        stages["persistence"] = {"status": "skipped", "error": "scoring failed"}
 
     # Crawl4AI
     if CRAWL4AI_AVAILABLE:
@@ -373,8 +424,8 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
             pos = sum(1 for m in brand_mentions if m.get("sentiment") == "positive")
             neg = sum(1 for m in brand_mentions if m.get("sentiment") == "negative")
             top_title = brand_mentions[0].get("title", "-")[:80] if brand_mentions else "-"
-            sources = set(m.get("source", "?") for m in brand_mentions)
-            source_str = "+".join(sorted(sources)) if sources else "-"
+            mention_sources = set(m.get("source", "?") for m in brand_mentions)
+            source_str = "+".join(sorted(mention_sources)) if mention_sources else "-"
             report.append(f"| {brand} | {len(brand_mentions)} | {pos} | {neg} | {source_str} | {top_title} |")
         report.append("")
 
@@ -487,7 +538,7 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
             for ef in enhanced_files[:5]:
                 try:
                     with open(ef) as f:
-                        edata = json.load(f.read() or "{}") if f else {}
+                        edata = json.load(f)
                     eu = edata.get("url", "")
                     et = edata.get("title", "")[:80] or "内容"
                     if eu:
@@ -503,13 +554,27 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
     out_path = biweekly_dir / f"{scored.get('run_id', make_run_id())}_competitor_review.md"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(report))
+    stages["report"] = {"status": "success", "error": None}
     log(f"Bi-weekly report saved to {out_path}", "BIWEEKLY")
 
     log("=" * 60, "BIWEEKLY")
     log("Bi-weekly pipeline complete", "BIWEEKLY")
     log("=" * 60, "BIWEEKLY")
     if write_summary_file:
-        write_run_summary(base_dir, run_id, "biweekly", days, sources, now=window_now)
+        summary = write_run_summary(
+            base_dir, run_id, "biweekly", days, sources, now=window_now, stages=stages
+        )
+        pipeline_status, exit_code = summary["status"], summary["exit_code"]
+    else:
+        pipeline_status, exit_code = _pipeline_status(sources, stages)
+    return {
+        "path": str(out_path),
+        "total": scored.get("total", 0),
+        "run_id": run_id,
+        "pipeline_status": pipeline_status,
+        "exit_code": exit_code,
+        "stages": stages,
+    }
 
 
 def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run_id=None, now=None):
@@ -523,6 +588,7 @@ def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run
     run_id = run_id or make_run_id()
     window_now = now or datetime.now(timezone.utc)
     sources = collect_sources(base_dir, run_id, days, web_source, search_results_file)
+    stages = {}
 
     # Scrapling
     scrapling_results = []
@@ -543,35 +609,59 @@ def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run
             log(f"  Scrapling failed: {e}", "SCRP")
 
     # Scoring
-    scored = {"total": 0, "mentions": [], "run_id": ""}
+    scored = {"total": 0, "mentions": [], "run_id": run_id}
     try:
-        scored = score_and_save(base_dir, days=days, now=window_now)
+        scored = score_and_save(base_dir, days=days, now=window_now, run_id=run_id)
+        stages["scoring"] = {"status": "success", "error": None}
         log(f"  Scored: {scored['total']} mentions", "FULL")
         log(f"  By source: {scored.get('by_source', {})}", "FULL")
         log(f"  By sentiment: {scored.get('by_sentiment', {})}", "FULL")
         log(f"  By topic: {scored.get('by_topic', {})}", "FULL")
         log(f"  By severity: {scored.get('by_severity', {})}", "FULL")
     except Exception as e:
+        stages["scoring"] = {"status": "failed", "error": str(e)}
         log(f"  Scoring failed: {e}", "FULL")
 
     # Persist
-    run_persist(base_dir, scored, "full")
+    if stages["scoring"]["status"] == "success":
+        stages["persistence"] = run_persist(base_dir, scored, "full")
+    else:
+        stages["persistence"] = {"status": "skipped", "error": "scoring failed"}
 
     # Weekly report
     weekly_result = {"total": 0}
     try:
         from generate_weekly_report import generate_report
-        weekly_result = generate_report(base_dir, days=days, now=window_now)
+        weekly_result = generate_report(base_dir, days=days, now=window_now, run_id=run_id)
+        stages["report"] = {"status": "success", "error": None}
         log(f"  Weekly report: {weekly_result['total']} mentions", "FULL")
     except Exception as e:
+        stages["report"] = {"status": "failed", "error": str(e)}
         log(f"  Weekly report failed: {e}", "FULL")
 
     # Bi-weekly report
-    run_biweekly(base_dir, days=days, web_source=web_source, search_results_file=search_results_file,
-                 run_id=run_id, collect_data=False, write_summary_file=False, now=window_now)
+    biweekly_result = run_biweekly(
+        base_dir, days=days, web_source=web_source, search_results_file=search_results_file,
+        run_id=run_id, collect_data=False, write_summary_file=False, now=window_now
+    )
+    stages["biweekly_report"] = {
+        "status": "success" if biweekly_result.get("stages", {}).get("report", {}).get("status") == "success" else "partial",
+        "error": biweekly_result.get("stages", {}).get("report", {}).get("error"),
+    }
+    if biweekly_result.get("exit_code"):
+        stages["report"] = {
+            "status": "failed",
+            "error": "biweekly sub-pipeline failed during full run",
+        }
 
     # Competitor intelligence
-    run_competitor(base_dir)
+    competitor_result = run_competitor(base_dir, run_id=run_id)
+    stages["competitor_report"] = competitor_result["stage"]
+    if competitor_result.get("exit_code"):
+        stages["report"] = {
+            "status": "failed",
+            "error": competitor_result["stage"].get("error") or "competitor report failed",
+        }
 
     # Crawl4AI
     enhanced = []
@@ -600,10 +690,17 @@ def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run
     log("COMPREHENSIVE ANALYSIS COMPLETE", "FULL")
     log(f"  Mentions: {scored.get('total', 0)} | Crawl4AI: {len(enhanced)} | Scrapling: {len(scrapling_results)}", "FULL")
     log("=" * 80, "FULL")
-    write_run_summary(base_dir, run_id, "full", days, sources, now=window_now)
+    summary = write_run_summary(base_dir, run_id, "full", days, sources, now=window_now, stages=stages)
+    return {
+        **weekly_result,
+        "run_id": run_id,
+        "pipeline_status": summary["status"],
+        "exit_code": summary["exit_code"],
+        "stages": stages,
+    }
 
 
-def run_competitor(base_dir):
+def run_competitor(base_dir, run_id=None):
     """Run competitor intelligence: Amazon prices + FB ads + page snapshots + Google ads."""
     log("=" * 60, "COMPETITOR")
     log("Starting competitor intelligence check", "COMPETITOR")
@@ -611,14 +708,31 @@ def run_competitor(base_dir):
 
     if not COMPETITOR_AVAILABLE:
         log("competitor_monitor.py not available - skipping", "COMPETITOR")
-        return
+        return {
+            "pipeline_status": "failed",
+            "exit_code": 1,
+            "run_id": run_id or make_run_id(),
+            "stage": {"status": "failed", "error": "competitor_monitor.py is unavailable"},
+        }
 
     try:
         from competitor_monitor import run_full_competitor_check
         run_full_competitor_check(base_dir)
         log("Competitor intelligence complete", "COMPETITOR")
+        return {
+            "pipeline_status": "success",
+            "exit_code": 0,
+            "run_id": run_id or make_run_id(),
+            "stage": {"status": "success", "error": None},
+        }
     except Exception as e:
-        log(f"Competitor check failed (non-blocking): {e}", "COMPETITOR")
+        log(f"Competitor check failed: {e}", "COMPETITOR")
+        return {
+            "pipeline_status": "failed",
+            "exit_code": 1,
+            "run_id": run_id or make_run_id(),
+            "stage": {"status": "failed", "error": str(e)},
+        }
 
 
 def main():
@@ -650,18 +764,44 @@ def main():
         log(f"Unknown phase: {phase}. Use: weekly / biweekly / full / competitor", "MAIN")
         sys.exit(1)
 
-    if phase == "competitor":
-        phases[phase](base_dir)
-    else:
-        default_days = {"weekly": 7, "biweekly": 14, "full": 30}[phase]
-        phases[phase](
+    default_days = {"weekly": 7, "biweekly": 14, "full": 30}.get(phase, 1)
+    pipeline_run_id = make_run_id()
+    try:
+        if phase == "competitor":
+            result = phases[phase](base_dir, run_id=pipeline_run_id)
+        else:
+            result = phases[phase](
+                base_dir,
+                days=args.days or default_days,
+                web_source=args.web_source,
+                search_results_file=args.search_results_file,
+                run_id=pipeline_run_id,
+            )
+    except Exception as exc:
+        log(f"Pipeline failed: {exc}", "MAIN")
+        write_run_summary(
             base_dir,
-            days=args.days or default_days,
-            web_source=args.web_source,
-            search_results_file=args.search_results_file,
+            pipeline_run_id,
+            phase,
+            args.days or default_days,
+            {},
+            stages={"report": {"status": "failed", "error": str(exc)}},
+        )
+        return 1
+    if phase == "competitor":
+        write_run_summary(
+            base_dir,
+            pipeline_run_id,
+            phase,
+            default_days,
+            {},
+            stages={"report": result.get("stage", {"status": "failed", "error": "missing result"})},
         )
     log(f"Pipeline completed: {phase}", "MAIN")
+    if isinstance(result, dict):
+        return int(result.get("exit_code", 0) or 0)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -77,8 +77,11 @@ def normalize_source_url(source_url):
     if not parsed.netloc:
         return raw_url.rstrip("/").lower()
 
-    hostname = (parsed.hostname or "").lower()
-    port = parsed.port
+    try:
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return raw_url.rstrip("/").lower()
     netloc = hostname
     if port and not ((parsed.scheme == "http" and port == 80) or (parsed.scheme == "https" and port == 443)):
         netloc = f"{hostname}:{port}"
@@ -329,44 +332,101 @@ def _identity_hash(mention):
     return compute_content_hash(text) if text else ""
 
 
-def _merge_mentions(records):
-    """Merge a duplicate group and retain source/query/time provenance."""
-    merged = dict(records[0])
-    source_urls = []
-    sources = []
-    platforms = []
-    queries = []
-    run_ids = []
-    seen_times = []
+def _number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _best_text(records, field):
+    values = {str(record.get(field) or "") for record in records}
+    return max(values, key=lambda value: (len(value), value)) if values else ""
+
+
+def _evidence_rank(record):
+    confidence_rank = {"high": 3, "medium": 2, "low": 1}.get(record.get("confidence"), 0)
+    scope_rank = {"lumos": 4, "competitor": 3, "category": 2, "unknown": 1}.get(
+        record.get("brand_scope"), 0
+    )
+    return (
+        confidence_rank,
+        scope_rank,
+        bool(normalize_source_url(record.get("source_url", ""))),
+        len(record.get("content_excerpt", "") or ""),
+        len(record.get("title", "") or ""),
+        _number(record.get("score")),
+        _number(record.get("num_comments")),
+        json.dumps(record, ensure_ascii=False, sort_keys=True, default=str),
+    )
+
+
+def _merged_list(records, plural_field, singular_field=None):
+    values = set()
     for record in records:
-        raw_url = record.get("source_url", "")
-        if raw_url and raw_url not in source_urls:
-            source_urls.append(raw_url)
-        for field, values in (("source", sources), ("platform", platforms), ("query", queries), ("run_id", run_ids)):
-            value = record.get(field, "")
-            if value and value not in values:
-                values.append(value)
-        seen_times.extend(value for value in (
+        existing = record.get(plural_field, [])
+        if isinstance(existing, list):
+            values.update(str(value) for value in existing if value)
+        if singular_field and record.get(singular_field):
+            values.add(str(record[singular_field]))
+    return sorted(values)
+
+
+def _merge_mentions(records):
+    """Merge a duplicate group deterministically while retaining strongest evidence."""
+    strongest = max(records, key=_evidence_rank)
+    merged = dict(strongest)
+    merged["title"] = _best_text(records, "title")
+    merged["content_excerpt"] = _best_text(records, "content_excerpt")
+    merged["score"] = max((_number(record.get("score")) for record in records), default=0)
+    merged["num_comments"] = max((_number(record.get("num_comments")) for record in records), default=0)
+
+    confidence = max(
+        (record.get("confidence", "") for record in records),
+        key=lambda value: ({"high": 3, "medium": 2, "low": 1}.get(value, 0), value),
+        default="medium",
+    )
+    scope = max(
+        (record.get("brand_scope", "") for record in records),
+        key=lambda value: ({"lumos": 4, "competitor": 3, "category": 2, "unknown": 1}.get(value, 0), value),
+        default="unknown",
+    )
+    merged["confidence"] = confidence or "medium"
+    merged["brand_scope"] = scope or "unknown"
+    owners = sorted({
+        str(record.get("action_owner")) for record in records
+        if record.get("action_owner") not in (None, "", "none")
+    })
+    if owners:
+        merged["action_owner"] = owners[0]
+    status_rank = {"new": 0, "open": 1, "in_review": 2, "resolved": 3, "closed": 4}
+    statuses = {str(record.get("action_status")) for record in records if record.get("action_status")}
+    if statuses:
+        merged["action_status"] = max(statuses, key=lambda value: (status_rank.get(value, 1), value))
+
+    normalized_urls = sorted({
+        normalize_source_url(record.get("source_url", "")) for record in records
+        if normalize_source_url(record.get("source_url", ""))
+    })
+    if normalized_urls:
+        merged["source_url"] = normalized_urls[0]
+    merged["source_urls"] = _merged_list(records, "source_urls", "source_url")
+    merged["sources"] = _merged_list(records, "sources", "source")
+    merged["platforms"] = _merged_list(records, "platforms", "platform")
+    merged["queries"] = _merged_list(records, "queries", "query")
+    merged["run_ids"] = _merged_list(records, "run_ids", "run_id")
+
+    seen_times = sorted({
+        value for record in records for value in (
             record.get("first_seen_at"), record.get("captured_at"), record.get("last_seen_at"),
-        ) if value)
-
-        if len(record.get("content_excerpt", "") or "") > len(merged.get("content_excerpt", "") or ""):
-            merged["content_excerpt"] = record.get("content_excerpt", "")
-        if len(record.get("title", "") or "") > len(merged.get("title", "") or ""):
-            merged["title"] = record.get("title", "")
-
-    canonical_url = normalize_source_url(merged.get("source_url", ""))
-    if canonical_url:
-        merged["source_url"] = canonical_url
-    merged["source_urls"] = source_urls
-    merged["sources"] = sources
-    merged["platforms"] = platforms
-    merged["queries"] = queries
-    merged["run_ids"] = run_ids
+        ) if value
+    })
     if seen_times:
-        merged["first_seen_at"] = min(seen_times)
-        merged["last_seen_at"] = max(seen_times)
-    merged["content_hash"] = _identity_hash(merged)
+        merged["first_seen_at"] = seen_times[0]
+        merged["last_seen_at"] = seen_times[-1]
+
+    hashes = sorted({(record.get("content_hash") or "").strip() for record in records if record.get("content_hash")})
+    merged["content_hash"] = hashes[0] if hashes else _identity_hash(merged)
     return merged
 
 
@@ -403,7 +463,10 @@ def deduplicate(mentions):
     groups = {}
     for index, mention in enumerate(copied):
         groups.setdefault(find(index), []).append(mention)
-    return [_merge_mentions(records) for records in groups.values()]
+    merged = [_merge_mentions(records) for records in groups.values()]
+    return sorted(merged, key=lambda mention: (
+        mention.get("source_url", ""), mention.get("content_hash", ""), mention.get("source", "")
+    ))
 
 
 # ── Full Scoring Pipeline ─────────────────────────────────
@@ -451,10 +514,10 @@ def filter_mentions_by_window(mentions, days=None, now=None):
     return in_window, quality_warnings
 
 
-def score_and_save(base_dir, days=None, now=None):
+def score_and_save(base_dir, days=None, now=None, run_id=None):
     """Load, dedup, classify, score, save processed mentions."""
     load_env(base_dir)
-    run_id = make_run_id()
+    run_id = run_id or make_run_id()
 
     all_mentions = load_all_raw_mentions(base_dir)
     windowed_mentions, window_quality = filter_mentions_by_window(all_mentions, days=days, now=now)
@@ -480,6 +543,7 @@ def score_and_save(base_dir, days=None, now=None):
     csv_path = processed_dir / f"{run_id}_mentions_scored.csv"
     fieldnames = [
         "run_id", "source", "platform", "query", "source_url", "source_urls", "sources", "queries", "first_seen_at", "last_seen_at", "title",
+        "author_name", "author_id", "author_handle", "author_profile_url",
         "content_excerpt", "published_at", "captured_at",
         "brand_scope", "product", "topic", "sentiment",
         "severity", "confidence", "data_quality", "score", "num_comments",

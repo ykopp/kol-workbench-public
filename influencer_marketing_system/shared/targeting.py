@@ -43,6 +43,22 @@ _LANGUAGE_TERMS = {
     "french": ("francais", "cyclisme", "velo", "cycliste"),
 }
 
+_LANGUAGE_TOKEN_SIGNALS = {
+    "english": {
+        "and", "bike", "channel", "creator", "cycling", "for", "from", "helmet",
+        "review", "reviews", "safety", "test", "tests", "the", "this", "with",
+    },
+    "spanish": {
+        "analisis", "bicicleta", "bicicletas", "canal", "casco", "ciclistas", "ciclismo",
+        "con", "de", "del", "el", "la", "los", "para", "prueba", "seguridad", "sobre",
+        "una", "y",
+    },
+    "french": {
+        "avec", "casque", "chaine", "cyclisme", "cycliste", "de", "des", "du", "essai",
+        "et", "la", "le", "les", "pour", "securite", "sur", "un", "une", "velo",
+    },
+}
+
 
 def _normalize_values(values: Iterable[str], allowed: tuple[str, ...]) -> tuple[str, ...]:
     allowed_set = set(allowed)
@@ -196,6 +212,35 @@ def _profile_text(profile: CreatorProfile) -> str:
     ).lower()
 
 
+def _external_language_text(profile: CreatorProfile) -> str:
+    """Return creator-supplied/public evidence without generated discovery notes."""
+    bio = profile.bio or ""
+    generated = "evidence rows from kol skill artifacts" in bio.lower()
+    if generated:
+        evidence_parts = []
+        for part in bio.split("|"):
+            label, separator, value = part.strip().partition(":")
+            if separator and label.strip().lower() in {"sample", "public evidence"}:
+                evidence_parts.append(value.strip())
+        bio = " ".join(evidence_parts)
+    text = " ".join((profile.name, bio))
+    return re.sub(r"https?://\S+", " ", text).lower()
+
+
+def _english_language_match(text: str) -> bool:
+    words = re.findall(r"\b[a-z]{2,}\b", text)
+    if len(words) < 5:
+        return False
+    tokens = set(words)
+    scores = {
+        language: len(tokens.intersection(signals))
+        for language, signals in _LANGUAGE_TOKEN_SIGNALS.items()
+    }
+    return scores["english"] >= 2 and scores["english"] > max(
+        scores["spanish"], scores["french"]
+    )
+
+
 def _explicit_age(text: str) -> int | None:
     patterns = (
         r"\b(?:age[d]?\s*)?(\d{2})\s*(?:years? old|year-old|yo|y/o)\b",
@@ -234,6 +279,7 @@ def evaluate_targeting(profile: CreatorProfile, criteria: TargetingCriteria) -> 
         }
 
     text = _profile_text(profile)
+    language_text = _external_language_text(profile)
     matches: list[str] = []
     mismatches: list[str] = []
     unknown: list[str] = []
@@ -292,10 +338,11 @@ def evaluate_targeting(profile: CreatorProfile, criteria: TargetingCriteria) -> 
         total += 1
         language_match = False
         if criteria.content_language == "english":
-            words = re.findall(r"\b[a-z]{3,}\b", text)
-            language_match = len(words) >= 5
+            language_match = _english_language_match(language_text)
         else:
-            language_match = bool(_term_match(text, _LANGUAGE_TERMS.get(criteria.content_language, ())))
+            language_match = bool(
+                _term_match(language_text, _LANGUAGE_TERMS.get(criteria.content_language, ()))
+            )
         if language_match:
             matches.append(f"public text language proxy: {criteria.content_language}")
         else:

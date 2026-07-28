@@ -15,6 +15,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import re
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse, urlunparse
 
@@ -46,7 +47,7 @@ def _extract_handle_from_url(url: str, platform: str) -> str:
     if not url:
         return ""
     patterns = {
-        "youtube": r"youtube\.com/@([A-Za-z0-9._-]+)",
+        "youtube": r"youtube\.com/(?:@|channel/|c/|user/)([A-Za-z0-9._-]+)",
         "instagram": r"instagram\.com/([A-Za-z0-9._-]+)",
         "tiktok": r"tiktok\.com/@([A-Za-z0-9._-]+)",
     }
@@ -65,13 +66,67 @@ def normalize_profile_url(url: str) -> str:
     if not url:
         return ""
     url = url.strip().rstrip("/").lower()
+    if "://" not in url:
+        url = "https://" + url.lstrip("/")
     parsed = urlparse(url)
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", ""))
+    hostname = (parsed.hostname or "").removeprefix("www.").removeprefix("m.")
+    path = parsed.path.rstrip("/")
+    if hostname in {"youtube.com", "instagram.com", "tiktok.com"}:
+        path = re.sub(r"/(videos|about|featured)$", "", path)
+    return urlunparse(("https", hostname, path, "", "", ""))
+
+
+def _merge_duplicate_profiles(
+    first: CreatorProfile,
+    second: CreatorProfile,
+    preferred_creator_ids: Set[str],
+) -> CreatorProfile:
+    """Keep the evidence-linked identity while filling it with stronger public data."""
+    first_preferred = first.creator_id in preferred_creator_ids
+    second_preferred = second.creator_id in preferred_creator_ids
+    if first_preferred != second_preferred:
+        winner, other = (first, second) if first_preferred else (second, first)
+    else:
+        def rank(profile: CreatorProfile) -> tuple[int, float, int]:
+            followers = profile.followers if isinstance(profile.followers, int) else 0
+            return followers, float(profile.confidence or 0), int(bool(profile.profile_url))
+
+        winner, other = (first, second) if rank(first) >= rank(second) else (second, first)
+
+    merged = replace(winner)
+    merged.followers = max(
+        (value for value in (first.followers, second.followers) if isinstance(value, int)),
+        default=None,
+    )
+    merged.total_posts = max(
+        (value for value in (first.total_posts, second.total_posts) if isinstance(value, int)),
+        default=None,
+    )
+    merged.content_categories = list(dict.fromkeys(first.content_categories + second.content_categories))
+    merged.collab_brand_list = list(dict.fromkeys(first.collab_brand_list + second.collab_brand_list))
+    merged.is_brand_collab = first.is_brand_collab or second.is_brand_collab
+    merged.confidence = max(float(first.confidence or 0), float(second.confidence or 0))
+
+    for field in (
+        "name", "handle", "profile_url", "market", "bio", "contact_info",
+        "brand_relationship", "collected_at", "source",
+    ):
+        if not getattr(merged, field):
+            setattr(merged, field, getattr(other, field))
+    if other.account_type_confidence > merged.account_type_confidence:
+        for field in (
+            "account_type", "account_type_confidence", "account_type_reason", "kol_eligibility",
+        ):
+            setattr(merged, field, getattr(other, field))
+    if other.observed_or_inferred == "Observed":
+        merged.observed_or_inferred = "Observed"
+    return merged
 
 
 def deduplicate(
     profiles: List[CreatorProfile],
     strict: bool = True,
+    preferred_creator_ids: Optional[Set[str]] = None,
 ) -> Tuple[List[CreatorProfile], List[Dict[str, Any]]]:
     """Deduplicate a list of creator profiles.
 
@@ -82,6 +137,7 @@ def deduplicate(
     Returns:
         Tuple of (deduplicated_profiles, removed_report).
     """
+    preferred_creator_ids = preferred_creator_ids or set()
     seen: Dict[str, CreatorProfile] = {}
     removed: List[Dict[str, Any]] = []
 
@@ -92,23 +148,15 @@ def deduplicate(
             existing = seen[key]
             # Merge or keep the better one
             if strict:
-                pf = int(p.followers) if p.followers and str(p.followers).isdigit() else 0
-                ef = int(existing.followers) if existing.followers and str(existing.followers).isdigit() else 0
-                if pf > ef:
-                    removed.append({
-                        "kept": p.name,
-                        "removed": existing.name,
-                        "reason": f"粉丝量更高 ({p.followers} > {existing.followers})",
-                        "dedup_key": key,
-                    })
-                    seen[key] = p
-                else:
-                    removed.append({
-                        "kept": existing.name,
-                        "removed": p.name,
-                        "reason": f"已有粉丝量更高 ({existing.followers} >= {p.followers})",
-                        "dedup_key": key,
-                    })
+                merged = _merge_duplicate_profiles(existing, p, preferred_creator_ids)
+                removed_profile = p if merged.creator_id == existing.creator_id else existing
+                seen[key] = merged
+                removed.append({
+                    "kept": merged.name,
+                    "removed": removed_profile.name,
+                    "reason": "保留证据身份并合并较完整数据",
+                    "dedup_key": key,
+                })
             else:
                 # Merge: keep higher followers, merge categories
                 pf = int(p.followers) if p.followers and str(p.followers).isdigit() else 0
@@ -141,16 +189,17 @@ def deduplicate(
         if url_norm in url_map:
             # URL collision - same URL, different keys
             existing = url_map[url_norm]
-            pf2 = int(p.followers) if p.followers and str(p.followers).isdigit() else 0
-            ef2 = int(existing.followers) if existing.followers and str(existing.followers).isdigit() else 0
-            if pf2 > ef2:
-                del seen[next(k for k, v in seen.items() if v == existing)]
-                url_map[url_norm] = p
-            else:
+            merged = _merge_duplicate_profiles(existing, p, preferred_creator_ids)
+            existing_key = next(k for k, v in seen.items() if v == existing)
+            del seen[existing_key]
+            if key in seen:
                 del seen[key]
+            merged_key = normalize_for_dedup(merged)
+            seen[merged_key] = merged
+            url_map[url_norm] = merged
             removed.append({
-                "kept": url_map[url_norm].name,
-                "removed": p.name,
+                "kept": merged.name,
+                "removed": p.name if merged.creator_id == existing.creator_id else existing.name,
                 "reason": "URL重复",
                 "dedup_key": url_norm,
             })

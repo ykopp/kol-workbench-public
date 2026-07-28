@@ -1,13 +1,15 @@
-# Lumos Influencer Marketing System Runbook
+# KOL Workbench Runbook
 
 This runbook covers the current L1 -> L2 -> L3 workflow, free Instagram/TikTok public-web discovery, and the artifacts to inspect before using results for outreach decisions.
+
+Public discovery results first enter `processed/discovery_candidates.tsv`. Review them in `Find & review > Evidence review` and record one of four lifecycle states: `pending`, `needs_evidence`, `approved`, or `rejected`. Approval moves records into the historical library and canonical `processed/creator_profiles.tsv`; L2/L3 intentionally ignore every unapproved discovery row. Review reasons and reviewer metadata are retained in the candidate table and append-only `processed/discovery_review_events.jsonl`.
 
 ## Quick Start
 
 Run all commands from the cloned repository root:
 
 ```bash
-cd lumos-kol-workbench-public
+cd kol-workbench-public
 ```
 
 Install dependencies when needed:
@@ -42,8 +44,18 @@ git pull --ff-only origin main
 After that, macOS users can double-click `update.command`, and Windows users can
 double-click `update_windows.bat`. Both wrappers run `scripts/update_workbench.py`,
 which requires a clean `main` checkout and performs only a fast-forward merge from
-`origin/main`. Ignored local runtime data remains untouched. A ZIP download must be
+`origin/main`. Before fetching, the updater requires `origin` to be the canonical
+`https://github.com/ykopp/kol-workbench-public.git` HTTPS URL or its GitHub SSH
+equivalent. Ignored local runtime data remains untouched. A ZIP download must be
 replaced with a proper Git clone before one-click updates can work.
+
+## Local Security Boundary
+
+The macOS and Windows launchers require Python 3.11 or newer, repair a managed
+`.venv` that is missing `pip`, and bind Streamlit to `127.0.0.1`. The repository
+configuration applies the same loopback binding to manual Streamlit runs. This app
+does not provide remote-user authentication; do not change the address to `0.0.0.0`
+or expose port 8501 through a public proxy or port forward.
 
 ## Data Roots
 
@@ -85,6 +97,108 @@ data/raw/collection_summary.json
 data/raw/content_metrics.jsonl
 data/raw/data_quality_summary.json
 ```
+
+## Manual Search Journal
+
+Every `Find KOLs` or `Offline demo` action creates a bounded record in:
+
+```text
+data/processed/search_runs.jsonl
+```
+
+The journal records criteria, stage, source mode, candidate/exclusion counts,
+partial failures, artifact references, and comparison counts against the prior
+matching search. Candidate identities are stored only as hashes, and machine-local
+absolute paths and credential-shaped text are sanitized. Use the `Recent searches`
+expander in the web interface for the operator view.
+
+## Seed Lookalike Discovery
+
+Open `Analysis & recommendations > Similar creators`.
+
+- `KOL link` accepts a YouTube, Instagram, or TikTok creator profile URL. The
+  system builds a best-effort public seed profile, derives bounded topic terms,
+  runs the existing free discovery adapters, removes the seed itself and
+  classified non-KOL accounts, and ranks the remaining candidates.
+- `Quality pool` uses a reviewed historical creator as the seed. Current
+  cooldown members can be excluded before candidates are ranked.
+- `Compare current pool` is the legacy local-only comparison and never recalls
+  a new account.
+
+Similarity is not cooperation suitability. Each result keeps three separate
+values: `similarity_score`, `replacement_score`, and `similarity_confidence`.
+Unavailable dimensions stay null and lower confidence; they do not receive a
+neutral or zero-performance score. `replacement_basis=similarity_proxy_only`
+means no campaign-target evidence was available, so the value must not be read
+as a predicted cooperation outcome.
+
+Seed-to-candidate relation records are stored separately from creator profiles:
+
+```text
+data/processed/similarity_search_runs.jsonl
+```
+
+New candidates still enter `discovery_candidates.tsv` as review work and do not
+reach L2/L3 until approved.
+
+## Collaboration Reviews and Quality Pool
+
+In the `Quality pool` mode, expand `Add completed collaboration review`.
+Record the campaign objective, product, market, actual and target primary
+result, actual and target cost per result, content quality, execution, brand
+fit, evidence links, and any compliance risk.
+
+The objective must be one of:
+
+```text
+awareness
+review_authority
+conversion
+competitor_audience
+```
+
+The score uses only known components. One high-scoring collaboration can become
+`promising`; at least two matching segment reviews plus sufficient confidence
+are required for `proven`. Compliance or brand-safety risk produces `excluded`
+regardless of the numeric result.
+
+Artifacts:
+
+```text
+data/processed/collaboration_reviews.jsonl
+data/processed/quality_pool.json
+```
+
+The quality-pool segment is:
+
+```text
+campaign objective | product | market | platform
+```
+
+This prevents an awareness creator from being averaged together with a
+conversion or review-authority creator.
+
+## Candidate Review Lifecycle
+
+In `Evidence review`, select one or more rows and choose:
+
+- `Approve`: move into historical library and `creator_profiles.tsv` for L2/L3.
+- `Needs evidence`: keep in discovery with a required reason.
+- `Reject`: keep an auditable decision and remove the identity from scoring inputs.
+
+All structured evidence is also available in
+`data/processed/evidence_records.jsonl`; legacy `evidence_links` fields remain
+readable for compatibility.
+
+## Monitor-to-Candidate Bridge
+
+After a manual PR/social monitor run, open `PR & competitor monitor > PR & social
+monitor`. The candidate section only considers evidence aligned to the current run
+window. A record requires a public mention URL, a traceable social profile or
+handle, and personal-creator evidence. Explicit or classified brands, IBD/retailers,
+media, and organizations remain in monitoring with an exclusion reason. Selected
+records enter `discovery_candidates.tsv` as `pending`; demographic and audience
+fields remain unknown and no score is generated before approval.
 
 ## Instagram Free Discovery
 

@@ -63,10 +63,10 @@ def get_high_quality_mentions(mentions, topic, min_score=5):
     ]
 
 
-def generate_report(base_dir, days=7, now=None):
+def generate_report(base_dir, days=7, now=None, run_id=None):
     now = now or datetime.now()
     mentions, window_quality = load_recent_data(base_dir, days=days, now=now, include_quality=True)
-    run_id = make_run_id()
+    run_id = run_id or make_run_id()
     print(f"[Weekly Report] Run ID: {run_id}  Loaded {len(mentions)} mentions")
 
     today = now
@@ -88,6 +88,7 @@ def generate_report(base_dir, days=7, now=None):
     pos_pct = round(by_sentiment.get("positive", 0) / total_sentiment * 100)
     neu_pct = round(by_sentiment.get("neutral", 0) / total_sentiment * 100)
     neg_pct = round(by_sentiment.get("negative", 0) / total_sentiment * 100)
+    mixed_pct = round(by_sentiment.get("mixed", 0) / total_sentiment * 100)
 
     top_topics = by_topic.most_common(5)
     safety_mentions = get_high_quality_mentions(mentions, "safety")
@@ -152,10 +153,15 @@ def generate_report(base_dir, days=7, now=None):
     report.append("|--------|--------|------|--------|-----------|")
     for src, count in by_source.most_common():
         pct = round(count / total * 100) if total > 0 else 0
-        neg_count = sum(1 for m in mentions if m.get("source") == src and m.get("sentiment") == "negative")
+        neg_count = sum(
+            1 for m in mentions
+            if m.get("source") == src and m.get("sentiment") in ("negative", "mixed")
+        )
         confidence = "高" if src in ("reddit", "youtube") else "中"
         report.append(f"| {src} | {count} | {pct}% | {neg_count} | {confidence} |")
-    report.append(f"\n**总提及量**: {total} | 正面 {pos_pct}% / 中性 {neu_pct}% / 负面 {neg_pct}%")
+    report.append(
+        f"\n**总提及量**: {total} | 正面 {pos_pct}% / 中性 {neu_pct}% / 负面 {neg_pct}% / 混合 {mixed_pct}%"
+    )
     anomaly_count = by_quality.get("anomaly", 0)
     if anomaly_count > 0:
         report.append(f" | 数据异常 {anomaly_count} 条")
@@ -314,6 +320,7 @@ def generate_report(base_dir, days=7, now=None):
         "positive_pct": pos_pct,
         "neutral_pct": neu_pct,
         "negative_pct": neg_pct,
+        "mixed_pct": mixed_pct,
         "quality_warnings": window_quality,
     }
 

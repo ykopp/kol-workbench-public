@@ -44,6 +44,16 @@ SUPPORTED_PUBLIC_WEB_PLATFORMS = {
     "tiktok": "tiktok.com",
 }
 
+
+def is_requested_platform_url(url: str, platform: str) -> bool:
+    """Return whether a URL belongs to the requested social platform."""
+    domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.lower())
+    if not domain:
+        return False
+    hostname = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
+    return hostname == domain or hostname.endswith(f".{domain}")
+
+
 DEFAULT_CATEGORY_TERMS = (
     "bike commuter",
     "urban cycling",
@@ -241,6 +251,8 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 results = self._parse_search_html(search_html, platform=platform)
             query_diag["search_result_count"] = len(results)
             for result in results:
+                if not is_requested_platform_url(result.get("url", ""), platform):
+                    continue
                 if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
                     continue
                 text = f"{result['title']} {result['snippet']} {result['url']}"
@@ -305,6 +317,8 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.last_evidence_links = {}
         self.last_excluded_profiles = []
         for result in results:
+            if not is_requested_platform_url(result.get("url", ""), platform):
+                continue
             if relevance_terms and not self._matches_relevance_terms(result, relevance_terms):
                 continue
             text = (
@@ -374,8 +388,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         except Exception:
             return []
         rows: list[dict[str, str]] = []
-        domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.lower())
-        if not domain:
+        if platform.lower() not in SUPPORTED_PUBLIC_WEB_PLATFORMS:
             return []
         try:
             with DDGS() as ddgs:
@@ -383,7 +396,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                     url = result.get("href") or result.get("url") or ""
                     title = result.get("title") or ""
                     snippet = result.get("body") or result.get("snippet") or ""
-                    if domain not in f"{url} {title} {snippet}".lower():
+                    if not is_requested_platform_url(url, platform):
                         continue
                     rows.append({"url": url, "title": title, "snippet": snippet})
         except Exception as exc:
@@ -434,7 +447,6 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
 
     def _parse_bing_html(self, search_html: str, platform: str = "instagram") -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
-        domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.lower(), "instagram.com")
         blocks = re.findall(r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>', search_html or "", flags=re.I | re.S)
         for block in blocks:
             link_match = re.search(r"<h2[^>]*>\s*<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", block, flags=re.I | re.S)
@@ -444,13 +456,12 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             title = self._strip_tags(link_match.group(2))
             snippet_match = re.search(r"<p[^>]*>(.*?)</p>", block, flags=re.I | re.S)
             snippet = self._strip_tags(snippet_match.group(1)) if snippet_match else ""
-            if url and domain in url.lower():
+            if url and is_requested_platform_url(url, platform):
                 rows.append({"url": url, "title": title, "snippet": snippet})
         return rows
 
     def _parse_duckduckgo_html(self, search_html: str, platform: str = "instagram") -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
-        domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.lower(), "instagram.com")
         blocks = re.split(r'<div[^>]+class="[^"]*result[^"]*"[^>]*>', search_html or "", flags=re.I)
         for block in blocks:
             link_match = re.search(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, flags=re.I | re.S)
@@ -462,7 +473,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             if not snippet_match:
                 snippet_match = re.search(r'<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>', block, flags=re.I | re.S)
             snippet = self._strip_tags(snippet_match.group(1)) if snippet_match else ""
-            if url and domain in url.lower():
+            if url and is_requested_platform_url(url, platform):
                 rows.append({"url": url, "title": title, "snippet": snippet})
         return rows
 

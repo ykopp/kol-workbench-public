@@ -1,9 +1,21 @@
 from datetime import date
 
+from influencer_marketing_system.layer2_analysis.analyzers.content_quality import analyze_content_quality
 from influencer_marketing_system.layer2_analysis.analyzers.content_spread import analyze_content_spread
 from influencer_marketing_system.layer2_analysis.analyzers.industry_trend import analyze_industry_trends
 from influencer_marketing_system.layer3_outreach.recommendation.scoring import calculate_cooperation_score
 from influencer_marketing_system.shared.models import ContentMetric, CreatorProfile
+
+
+def test_missing_content_quality_is_an_explicit_unknown_dimension():
+    result = analyze_content_quality(
+        CreatorProfile(creator_id="missing_quality", platform="youtube"),
+        [],
+    )
+
+    assert result["quality_status"] == "unknown"
+    assert result["grade"] == "N/A"
+    assert all(value is None for value in result["dimensions"].values())
 
 
 def test_content_trend_uses_published_order_not_collection_order():

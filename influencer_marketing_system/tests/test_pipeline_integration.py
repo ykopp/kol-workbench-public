@@ -102,6 +102,32 @@ def test_l1_l2_l3_pipeline_uses_temp_data_root(tmp_path):
     assert "recommended_objective" in l3_result["recommendations"][0]
 
 
+def test_l2_composite_excludes_missing_content_dimensions(tmp_path):
+    store = DataStore(data_root=tmp_path)
+    store.save_creator_profiles(
+        [
+            CreatorProfile(
+                creator_id="youtube_missing_content",
+                name="Missing Content",
+                platform="youtube",
+                followers=100_000,
+                market="North America",
+                content_categories=["Cycling"],
+            )
+        ]
+    )
+
+    row = L2Pipeline(data_root=tmp_path).run()["creator_results"][0]
+    expected = round(
+        (row["audience_match_score"] * 0.25 + row["skill_score"] * 0.20) / 0.45,
+        2,
+    )
+
+    assert row["score_detail"]["quality_evidence_status"] == "unknown"
+    assert row["score_detail"]["performance_evidence_status"] == "unknown"
+    assert row["composite_score"] == expected
+
+
 def test_l2_l3_cli_entrypoints_respect_data_root(tmp_path):
     _seed_portable_profiles(tmp_path)
     L1Pipeline(data_root=tmp_path).run(mode="brand", platforms=["youtube"])

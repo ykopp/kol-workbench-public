@@ -37,9 +37,18 @@ class CandidateDB:
         self.db_path = Path(db_path)
         self._init_db()
 
+    def _connect(self, *, rows: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if rows:
+            conn.row_factory = sqlite3.Row
+        return conn
+
     def _init_db(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._connect()
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS candidates (
                 creator_id TEXT PRIMARY KEY,
@@ -146,7 +155,10 @@ class CandidateDB:
 
     def upsert(self, candidate: Dict[str, Any]) -> None:
         """Insert or update a candidate."""
-        conn = sqlite3.connect(str(self.db_path))
+        candidate = dict(candidate)
+        if candidate.get("outreach_status") not in STATUS_FLOW:
+            candidate["outreach_status"] = "candidate"
+        conn = self._connect()
         conn.execute("""
             INSERT INTO candidates (
                 creator_id, name, platform, profile_url,
@@ -161,6 +173,9 @@ class CandidateDB:
                 notes, score_detail, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(creator_id) DO UPDATE SET
+                name = excluded.name,
+                platform = excluded.platform,
+                profile_url = excluded.profile_url,
                 cooperation_score = excluded.cooperation_score,
                 recency_score = excluded.recency_score,
                 frequency_score = excluded.frequency_score,
@@ -178,6 +193,7 @@ class CandidateDB:
                 contact_method = excluded.contact_method,
                 evidence_links = excluded.evidence_links,
                 data_quality_notes = excluded.data_quality_notes,
+                score_detail = excluded.score_detail,
                 campaign_objective = COALESCE(NULLIF(candidates.campaign_objective, ''), excluded.campaign_objective),
                 next_action = COALESCE(NULLIF(candidates.next_action, ''), excluded.next_action),
                 updated_at = excluded.updated_at
@@ -235,7 +251,7 @@ class CandidateDB:
         """
         removable_statuses = removable_statuses or ["candidate"]
         active_ids = [creator_id for creator_id in active_creator_ids if creator_id]
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._connect()
         try:
             where = []
             params: list[Any] = []
@@ -269,13 +285,12 @@ class CandidateDB:
 
     def get(self, creator_id: str) -> Optional[Dict[str, Any]]:
         """Get a single candidate by ID."""
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
+        conn = self._connect(rows=True)
         row = conn.execute(
             "SELECT * FROM candidates WHERE creator_id = ?", (creator_id,)
         ).fetchone()
         conn.close()
-        return dict(row) if row else None
+        return self._decode_row(dict(row)) if row else None
 
     def query(
         self,
@@ -287,8 +302,7 @@ class CandidateDB:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Query candidates with filters."""
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
+        conn = self._connect(rows=True)
 
         where = ["1=1"]
         params: list = []
@@ -314,40 +328,75 @@ class CandidateDB:
 
         rows = conn.execute(query, params).fetchall()
         conn.close()
-        return [dict(r) for r in rows]
+        return [self._decode_row(dict(r)) for r in rows]
+
+    @staticmethod
+    def _decode_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        for field, fallback in (
+            ("objective_scores", {}),
+            ("evidence_links", []),
+            ("score_detail", {}),
+        ):
+            value = row.get(field)
+            if not isinstance(value, str):
+                continue
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = fallback
+            row[field] = parsed if isinstance(parsed, type(fallback)) else fallback
+        return row
 
     # ── Status workflow ──
 
     def update_status(self, creator_id: str, new_status: str, notes: str = "") -> bool:
         """Update candidate status with workflow validation."""
-        current = self.get(creator_id)
-        if not current:
+        if new_status not in STATUS_FLOW:
             return False
 
-        old_status = current.get("outreach_status", "candidate")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT outreach_status FROM candidates WHERE creator_id = ?",
+                (creator_id,),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            old_status = row[0]
+            if old_status not in STATUS_FLOW or new_status not in STATUS_FLOW[old_status]:
+                conn.rollback()
+                return False
 
-        # Validate transition
-        allowed = STATUS_FLOW.get(old_status, [])
-        if new_status not in allowed and old_status in STATUS_FLOW:
-            return False
-
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute(
-            "UPDATE candidates SET outreach_status = ?, notes = ?, updated_at = ? WHERE creator_id = ?",
-            (new_status, notes, datetime.now().isoformat(), creator_id),
-        )
-        conn.execute(
-            "INSERT INTO status_history (creator_id, old_status, new_status, notes) VALUES (?, ?, ?, ?)",
-            (creator_id, old_status, new_status, notes),
-        )
-        conn.commit()
-        conn.close()
-        return True
+            changed_at = datetime.now().isoformat()
+            updated = conn.execute(
+                """
+                UPDATE candidates
+                SET outreach_status = ?, updated_at = ?
+                WHERE creator_id = ? AND outreach_status = ?
+                """,
+                (new_status, changed_at, creator_id, old_status),
+            )
+            if updated.rowcount != 1:
+                conn.rollback()
+                return False
+            conn.execute(
+                """
+                INSERT INTO status_history
+                    (creator_id, old_status, new_status, notes, changed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (creator_id, old_status, new_status, notes, changed_at),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
 
     def history(self, creator_id: str) -> List[Dict[str, Any]]:
         """Return status transition history for a candidate."""
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
+        conn = self._connect(rows=True)
         rows = conn.execute(
             """
             SELECT creator_id, old_status, new_status, notes, changed_at
@@ -385,7 +434,7 @@ class CandidateDB:
         values = list(updates.values())
         values.extend([datetime.now().isoformat(), creator_id])
 
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._connect()
         conn.execute(
             f"UPDATE candidates SET {assignments}, updated_at = ? WHERE creator_id = ?",
             values,
@@ -396,7 +445,7 @@ class CandidateDB:
 
     def delete(self, creator_id: str) -> bool:
         """Remove a candidate."""
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._connect()
         conn.execute("DELETE FROM candidates WHERE creator_id = ?", (creator_id,))
         conn.execute("DELETE FROM status_history WHERE creator_id = ?", (creator_id,))
         deleted = conn.total_changes > 0
@@ -408,8 +457,7 @@ class CandidateDB:
 
     def stats(self) -> Dict[str, Any]:
         """Get pool statistics."""
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
+        conn = self._connect(rows=True)
 
         total = conn.execute("SELECT COUNT(*) as c FROM candidates").fetchone()["c"]
 

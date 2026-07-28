@@ -194,6 +194,61 @@ class OutreachCandidate:
 
 
 @dataclass
+class CollaborationReview:
+    """Structured outcome review for one completed creator collaboration."""
+
+    review_id: str = ""
+    creator_id: str = ""
+    creator_name: str = ""
+    platform: str = ""
+    profile_url: str = ""
+    campaign_name: str = ""
+    campaign_objective: str = ""
+    product: str = ""
+    market: str = ""
+    collaboration_type: str = ""
+    completed_at: str = ""
+    cost_usd: Optional[float] = None
+    primary_metric_name: str = ""
+    primary_metric_actual: Optional[float] = None
+    primary_metric_target: Optional[float] = None
+    cost_per_result_actual: Optional[float] = None
+    cost_per_result_target: Optional[float] = None
+    content_quality_score: Optional[float] = None
+    execution_score: Optional[float] = None
+    brand_fit_score: Optional[float] = None
+    compliance_risk: bool = False
+    evidence_links: List[str] = field(default_factory=list)
+    notes: str = ""
+    reviewer: str = ""
+    reviewed_at: str = ""
+
+
+@dataclass
+class QualityPoolMember:
+    """Aggregated, evidence-aware quality-pool membership for a creator segment."""
+
+    creator_id: str = ""
+    creator_name: str = ""
+    platform: str = ""
+    profile_url: str = ""
+    segment_key: str = ""
+    campaign_objective: str = ""
+    product: str = ""
+    market: str = ""
+    quality_score: Optional[float] = None
+    evidence_confidence: float = 0.0
+    collaboration_count: int = 0
+    grade: str = "observe"  # proven / promising / observe / excluded
+    component_scores: Dict[str, Optional[float]] = field(default_factory=dict)
+    evidence_links: List[str] = field(default_factory=list)
+    last_collaboration_at: str = ""
+    cooldown_until: str = ""
+    exclusion_reason: str = ""
+    updated_at: str = ""
+
+
+@dataclass
 class BrandConfig:
     """Brand configuration from brands.yaml."""
 

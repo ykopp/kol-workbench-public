@@ -136,3 +136,29 @@ def test_evidence_only_mode_keeps_only_fully_verified_target_match(tmp_path):
     assert result.rows[0]["handle"] == "verifiedreviewer"
     assert result.rows[0]["target_match_status"] == "matched"
     assert result.rows[0]["target_evidence_coverage"] == 100.0
+
+
+def test_english_targeting_ignores_generated_discovery_boilerplate(tmp_path):
+    result = run_team_quick_search(
+        platform="youtube",
+        market="Global",
+        topic="casco bicicleta",
+        max_results=2,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        search_results=[
+            {
+                "title": "Prueba de casco bicicleta",
+                "snippet": "Analisis de seguridad para ciclistas urbanos.",
+                "url": "https://www.youtube.com/watch?v=spanish-only",
+                "creator": "Ciclismo Hoy",
+                "creator_url": "https://www.youtube.com/@ciclismohoy",
+                "channel_description": "Canal sobre ciclismo y seguridad.",
+            }
+        ],
+        targeting={"content_language": "english", "mode": "evidence_only"},
+    )
+
+    assert result.rows == []
+    assert result.warnings[-1].startswith("Evidence-only targeting may have removed")

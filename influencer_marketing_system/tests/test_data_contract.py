@@ -1,5 +1,5 @@
 from influencer_marketing_system.shared.data_store import DataStore
-from influencer_marketing_system.shared.models import OutreachCandidate
+from influencer_marketing_system.shared.models import CreatorProfile, OutreachCandidate
 from influencer_marketing_system.shared.utils import write_json
 
 
@@ -66,3 +66,41 @@ def test_datastore_candidate_db_methods_use_canonical_workflow(tmp_path):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(candidates)").fetchall()}
     conn.close()
     assert {"objective_scores", "evidence_links", "campaign_objective", "next_action"} <= columns
+
+
+def test_promote_discovery_candidates_bridges_into_l2_l3_profile_input(tmp_path):
+    store = DataStore(data_root=tmp_path)
+    store.save_creator_profiles(
+        [CreatorProfile(creator_id="existing", name="Existing", platform="youtube")]
+    )
+    store.save_discovery_candidates(
+        [
+            {
+                "creator_id": "youtube_new_creator",
+                "name": "New Creator",
+                "handle": "newcreator",
+                "platform": "youtube",
+                "profile_url": "https://youtube.com/@newcreator",
+                "followers": 25000,
+                "kol_eligibility": "eligible",
+                "needs_review": True,
+                "evidence_links": ["https://youtube.com/watch?v=evidence"],
+            },
+            {
+                "creator_id": "youtube_later",
+                "name": "Review Later",
+                "platform": "youtube",
+            },
+        ]
+    )
+
+    assert store.promote_discovery_candidates(["youtube_new_creator"]) == 1
+
+    profiles = {profile.creator_id: profile for profile in store.load_creator_profiles()}
+    assert set(profiles) == {"existing", "youtube_new_creator"}
+    assert profiles["youtube_new_creator"].followers == 25000
+    assert [row["creator_id"] for row in store.load_discovery_candidates()] == ["youtube_later"]
+    history = {row["creator_id"]: row for row in store.load_historical_library()}
+    assert history["youtube_new_creator"]["review_status"] == "approved"
+    assert history["youtube_new_creator"]["needs_review"] is False
+    assert history["youtube_new_creator"]["reviewed_at"]

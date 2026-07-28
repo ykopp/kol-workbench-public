@@ -1,7 +1,6 @@
 """TikTok data source adapter.
 
-Uses yt-dlp for search (primary) and Google News RSS as fallback.
-Apify integration is available as a premium upgrade path.
+Uses public-web discovery for search and yt-dlp for known-profile content fetches.
 """
 
 import sys
@@ -48,13 +47,19 @@ class TikTokDataSource(BaseDataSource):
 
     platform_key = "tiktok"
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_search_diagnostics: list[dict[str, Any]] = []
+
     def search(
         self,
         query: str,
         max_results: int = 20,
     ) -> List[Dict[str, Any]]:
-        """Search TikTok using yt-dlp."""
-        return _tiktok_yt_search(query, limit=max_results)
+        """Search TikTok through API-free public-web discovery."""
+        rows, diagnostics = _tiktok_public_web_search(query, limit=max_results)
+        self.last_search_diagnostics = diagnostics
+        return rows
 
     def fetch_profile(self, profile_url: str) -> CreatorProfile:
         """Fetch TikTok profile - best-effort public data."""
@@ -110,33 +115,38 @@ class TikTokDataSource(BaseDataSource):
 
 
 def _tiktok_yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
-    """Search TikTok via yt-dlp."""
-    template = "%(title)s\t%(webpage_url)s\t%(channel)s\t%(channel_url)s"
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--flat-playlist", "--print", template,
-        f"tiktoksearch{limit}:{query}",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False, timeout=60,
-        )
-        results = []
-        for line in proc.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 4:
-                results.append({
-                    "source": "tiktok_yt_dlp",
-                    "query": query,
-                    "title": parts[0],
-                    "url": parts[1],
-                    "creator": parts[2],
-                    "creator_url": parts[3],
-                    "platform": "tiktok",
-                })
-        return results[:limit]
-    except Exception:
-        return []
+    """Backward-compatible wrapper for API-free TikTok discovery."""
+    rows, _ = _tiktok_public_web_search(query, limit=limit)
+    return rows
+
+
+def _tiktok_public_web_search(
+    query: str,
+    limit: int = 20,
+) -> tuple[List[Dict[str, Any]], list[dict[str, Any]]]:
+    """Search TikTok through the existing API-free public-web discovery path."""
+    from .live_web_kol_discovery import LiveWebKOLDiscoverySource, build_tiktok_search_queries
+
+    source = LiveWebKOLDiscoverySource(timeout_sec=12)
+    queries = build_tiktok_search_queries(
+        market="Global",
+        category_terms=[query],
+        scene_terms=[],
+        competitor_terms=[],
+        max_queries=3,
+    )
+    profiles = source.discover_profiles(
+        platform="tiktok",
+        market="Global",
+        queries=queries,
+        max_results=limit,
+        relevance_terms=[query],
+    )
+    errors = [row for row in source.last_query_diagnostics if row.get("status") == "error"]
+    if errors and not profiles:
+        details = "; ".join(str(row.get("error") or "public search failed") for row in errors)
+        raise RuntimeError(f"TikTok public-web discovery failed: {details[:300]}")
+    return [profile.to_dict() for profile in profiles], source.last_query_diagnostics
 
 
 def _parse_tiktok_page(url: str) -> Optional[ContentMetric]:

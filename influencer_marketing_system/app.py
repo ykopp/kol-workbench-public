@@ -34,8 +34,8 @@ except ImportError:
     HAS_PLOTLY = False
 
 st.set_page_config(
-    page_title="Lumos Influencer Marketing System",
-    page_icon="LM",
+    page_title="KOL Workbench",
+    page_icon="KW",
     layout="wide",
     initial_sidebar_state="auto",
 )
@@ -1053,6 +1053,57 @@ def _display_value(value) -> str:
     return str(value)
 
 
+def active_targeting_constraints(targeting: dict | None) -> list[str]:
+    """Return concise labels for targeting constraints selected by the user."""
+    targeting = targeting or {}
+    labels = {
+        "creator_types": "Creator type",
+        "creator_age_band": "Creator age",
+        "audience_age_band": "Audience age",
+        "audience_focus": "Audience focus",
+        "audience_interests": "Audience interests",
+        "content_language": "Content language",
+    }
+    constraints = []
+    for field, label in labels.items():
+        value = targeting.get(field)
+        if isinstance(value, list):
+            value = ", ".join(str(item) for item in value if str(item).strip())
+        if value not in (None, "", []):
+            constraints.append(f"{label}: {value}")
+    follower_min = targeting.get("follower_min")
+    follower_max = targeting.get("follower_max")
+    if follower_min is not None or follower_max is not None:
+        lower = f"{int(follower_min):,}" if follower_min is not None else "any"
+        upper = f"{int(follower_max):,}" if follower_max is not None else "any"
+        constraints.append(f"Followers: {lower} to {upper}")
+    return constraints
+
+
+def discovery_review_status(row: dict, *, already_in_history: bool = False) -> str:
+    """Map stored evidence and eligibility signals to a reader-facing review state."""
+    stored_status = str(row.get("review_status", "") or "").strip().lower()
+    if already_in_history or stored_status == "approved":
+        return "Approved"
+    if stored_status == "needs_evidence":
+        return "Needs evidence"
+    account_type = str(row.get("account_type", "unknown") or "unknown").lower()
+    if (
+        stored_status == "rejected"
+        or str(row.get("kol_eligibility", "")).lower() == "excluded"
+        or account_type in {"organization", "brand", "media", "ibd_retailer", "retailer", "publication", "company"}
+    ):
+        return "Rejected"
+    evidence_url = _first_link(row.get("evidence_url")) or _first_link(row.get("evidence_links"))
+    needs_evidence = (
+        str(row.get("kol_eligibility", "")).lower() == "needs_review"
+        or account_type == "unknown"
+        or not evidence_url
+        or not str(row.get("profile_url", "") or "").strip()
+    )
+    return "Needs evidence" if needs_evidence else "Pending"
+
+
 def creator_context_lookup(
     profiles: pd.DataFrame | None = None,
     discovery_candidates: list[dict] | pd.DataFrame | None = None,
@@ -1502,13 +1553,40 @@ def _safe_sort_number(value) -> float:
         return -1.0
 
 
+def creator_engagement_rate_map(metrics: list[object]) -> dict[str, float]:
+    """Average known content engagement rates by creator without inventing missing data."""
+    grouped: dict[str, list[float]] = {}
+    for metric in metrics:
+        creator_id = str(getattr(metric, "creator_id", "") or "").strip()
+        value = getattr(metric, "engagement_rate", None)
+        if not creator_id or value is None:
+            continue
+        try:
+            grouped.setdefault(creator_id, []).append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return {
+        creator_id: sum(values) / len(values)
+        for creator_id, values in grouped.items()
+        if values
+    }
+
+
 class PipelineRunResult(str):
     """String-like subprocess output with an explicit success flag."""
 
-    def __new__(cls, output: str, *, ok: bool, returncode: int | None = None):
+    def __new__(
+        cls,
+        output: str,
+        *,
+        ok: bool,
+        returncode: int | None = None,
+        status: str | None = None,
+    ):
         obj = str.__new__(cls, output)
         obj.ok = ok
         obj.returncode = returncode
+        obj.status = status or ("success" if ok else "failed")
         return obj
 
 
@@ -1668,6 +1746,124 @@ def execute_team_quick_search(
     ).to_dict()
 
 
+def load_recent_search_runs(limit: int = 10) -> list[dict]:
+    """Load the privacy-safe journal for manually triggered discovery runs."""
+    from influencer_marketing_system.shared.search_run_store import SearchRunStore
+
+    return SearchRunStore(_DATA_DIR).recent_runs(limit=limit)
+
+
+def load_search_run(run_id: str) -> dict | None:
+    """Load one journal record for the active search result."""
+    if not run_id:
+        return None
+    from influencer_marketing_system.shared.search_run_store import SearchRunStore
+
+    return SearchRunStore(_DATA_DIR).get_run(run_id)
+
+
+def search_run_ui_state(run_record: dict | None) -> dict[str, object]:
+    """Map the persisted run outcome to one unambiguous Streamlit status."""
+    run_state = str((run_record or {}).get("status") or "success")
+    if run_state == "failed":
+        return {
+            "label": "Search failed",
+            "state": "error",
+            "progress_text": "All enabled search sources failed",
+            "expanded": True,
+        }
+    if run_state == "partial":
+        return {
+            "label": "Search partially complete",
+            "state": "complete",
+            "progress_text": "Partial shortlist and diagnostics ready",
+            "expanded": True,
+        }
+    return {
+        "label": "Search complete",
+        "state": "complete",
+        "progress_text": "Shortlist and diagnostics ready",
+        "expanded": False,
+    }
+
+
+def search_run_display_rows(runs: list[dict]) -> list[dict]:
+    """Return a compact operator view without candidate identifiers or local paths."""
+    rows = []
+    for run in runs:
+        comparison = run.get("comparison") or {}
+        rows.append(
+            {
+                "run_id": str(run.get("run_id") or "")[:12],
+                "status": run.get("status", ""),
+                "platform": run.get("platform", ""),
+                "market": run.get("market", ""),
+                "topics": run.get("topic_summary", ""),
+                "candidates": run.get("candidate_count", 0),
+                "filtered": run.get("excluded_count", 0),
+                "new": comparison.get("new_count", ""),
+                "repeated": comparison.get("repeated_count", ""),
+                "missing": comparison.get("missing_count", ""),
+                "source": run.get("source_mode", ""),
+                "finished_at": run.get("finished_at", ""),
+                "error": run.get("error", ""),
+            }
+        )
+    return rows
+
+
+def render_recent_search_history(limit: int = 10) -> None:
+    """Show recent manual searches and comparison counts for team handoff."""
+    try:
+        runs = load_recent_search_runs(limit=limit)
+    except Exception as exc:
+        st.warning(f"Search history could not be loaded: {str(exc)[:180]}")
+        return
+    with st.expander("Recent searches", expanded=False):
+        if not runs:
+            st.caption("No manual search runs have been recorded yet.")
+            return
+        st.table(pd.DataFrame(search_run_display_rows(runs)))
+
+
+def monitor_candidate_review_rows(mentions: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Prepare traceable monitor-to-candidate decisions while retaining source indexes."""
+    from influencer_marketing_system.shared.monitor_candidate_bridge import convert_monitor_mention
+
+    accepted = []
+    rejected = []
+    for index, mention in enumerate(mentions):
+        decision = convert_monitor_mention(mention)
+        if decision.accepted and decision.candidate:
+            candidate = dict(decision.candidate)
+            candidate["_mention_index"] = index
+            candidate["evidence_url"] = _first_link(candidate.get("evidence_links"))
+            accepted.append(candidate)
+        else:
+            rejected.append(
+                {
+                    "index": index,
+                    "reason_code": decision.reason_code,
+                    "reason": decision.reason,
+                    "evidence_url": _social_text(
+                        _social_first_value(mention, ("source_url", "url", "mention_url"), "")
+                    ),
+                }
+            )
+    return accepted, rejected
+
+
+def _repository_artifact_reference(value: str) -> str:
+    """Return a repository-relative artifact reference, never a machine-local path."""
+    if not value:
+        return ""
+    path = Path(value)
+    try:
+        return str(path.resolve().relative_to(_WORKSPACE_ROOT.resolve()))
+    except (OSError, ValueError):
+        return path.name
+
+
 _SOCIAL_SOURCE_LABELS = {
     "youtube": "YouTube",
     "reddit": "Reddit",
@@ -1750,6 +1946,7 @@ def load_social_monitor_summary(path: Path | None = None) -> dict:
         "source_path": str(summary_path),
         "run_id": "",
         "mode": "",
+        "status": "",
         "window_start": "",
         "window_end": "",
         "sources": [],
@@ -1775,6 +1972,7 @@ def load_social_monitor_summary(path: Path | None = None) -> dict:
         "exists": True,
         "run_id": _social_text(_social_first_value(data, ("run_id", "id"), "")),
         "mode": _social_text(_social_first_value(data, ("mode", "phase", "run_mode"), "")),
+        "status": _social_text(_social_first_value(data, ("status", "pipeline_status"), "")),
         "window_start": _social_text(_social_first_value(data, ("window_start", "start", "period_start"), "")),
         "window_end": _social_text(_social_first_value(data, ("window_end", "end", "period_end"), "")),
         "sources": normalize_social_monitor_sources(raw_sources),
@@ -2039,9 +2237,21 @@ def run_social_monitor_pipeline(
             timeout=timeout,
         )
         output = (proc.stdout or "") + ((proc.stderr or "") if proc.returncode != 0 else "")
+        summary_path = Path(cwd or SENTIMENT_MONITOR_ROOT) / "data" / "processed" / "latest_run_summary.json"
+        summary = load_social_monitor_summary(summary_path)
+        status = str(summary.get("status") or "").lower() if summary.get("exists") else ""
+        if status not in {"success", "partial", "failed"}:
+            status = "success" if proc.returncode == 0 else "failed"
         if proc.returncode != 0:
             output = f"Monitor pipeline failed with exit code {proc.returncode}.\n{output}".strip()
-        return PipelineRunResult(output, ok=proc.returncode == 0, returncode=proc.returncode)
+        elif status == "partial":
+            output = f"Monitor pipeline completed partially. Check source warnings below.\n{output}".strip()
+        return PipelineRunResult(
+            output,
+            ok=proc.returncode == 0 and status != "failed",
+            returncode=proc.returncode,
+            status=status,
+        )
     except subprocess.TimeoutExpired:
         return PipelineRunResult(f"Error: monitor pipeline timed out after {timeout} seconds.", ok=False, returncode=None)
     except Exception as exc:
@@ -2051,26 +2261,88 @@ def run_social_monitor_pipeline(
 # ── Pages ─────────────────────────────────────────────────
 
 
+_LEGACY_PAGE_OPTIONS = (
+    "Find KOLs",
+    "Overview",
+    "Historical Library",
+    "Discover New KOLs",
+    "Similar Creators",
+    "Recommended for Lumos",
+    "L1 Collection",
+    "L2 Analysis",
+    "L3 Outreach",
+    "PR & Social Monitor",
+)
+
+_WORKFLOW_PAGES = {
+    "Find & review": (
+        "Find KOLs",
+        "Evidence review",
+        "Creator library",
+    ),
+    "Analysis & recommendations": (
+        "Overview",
+        "Recommendations",
+        "Similar creators",
+        "L2 evidence analysis",
+        "L3 shortlist",
+    ),
+    "PR & competitor monitor": ("PR & social monitor",),
+    "Data & advanced": ("L1 collection",),
+}
+
+_WORKFLOW_PAGE_TO_LEGACY = {
+    "Find KOLs": "Find KOLs",
+    "Evidence review": "Discover New KOLs",
+    "Creator library": "Historical Library",
+    "Overview": "Overview",
+    "Recommendations": "Recommended for Lumos",
+    "Similar creators": "Similar Creators",
+    "L2 evidence analysis": "L2 Analysis",
+    "L3 shortlist": "L3 Outreach",
+    "PR & social monitor": "PR & Social Monitor",
+    "L1 collection": "L1 Collection",
+}
+
+
+def select_workflow_page() -> str:
+    """Return a task-oriented page while retaining collapsed legacy deep links."""
+    with st.sidebar.expander("Direct page access", expanded=False):
+        legacy_page = st.radio(
+            "Navigation",
+            _LEGACY_PAGE_OPTIONS,
+            index=None,
+            key="legacy_navigation",
+            help="Compatibility shortcuts for advanced users and saved testing flows.",
+        )
+
+    workflow = st.sidebar.radio(
+        "Workflow",
+        tuple(_WORKFLOW_PAGES),
+        key="workflow_navigation",
+    )
+    pages = _WORKFLOW_PAGES[workflow]
+    if len(pages) == 1:
+        selected = pages[0]
+    else:
+        selected = st.segmented_control(
+            "View",
+            pages,
+            default=pages[0],
+            required=True,
+            key=f"workflow_view_{workflow.lower().replace(' ', '_').replace('&', 'and')}",
+            width="stretch",
+        )
+    st.caption(f"Workflow: {workflow}" + (f" | Direct page: {legacy_page}" if legacy_page else ""))
+    return legacy_page or _WORKFLOW_PAGE_TO_LEGACY[selected]
+
+
 def main():
     inject_design_system()
-    st.sidebar.markdown("## Lumos")
-    st.sidebar.caption("Influencer Marketing System")
+    st.sidebar.markdown("## KOL Workbench")
+    st.sidebar.caption("Influencer discovery and evidence review")
 
-    layer = st.sidebar.radio(
-        "Navigation",
-        [
-            "Find KOLs",
-            "Overview",
-            "Historical Library",
-            "Discover New KOLs",
-            "Similar Creators",
-            "Recommended for Lumos",
-            "L1 Collection",
-            "L2 Analysis",
-            "L3 Outreach",
-            "PR & Social Monitor",
-        ],
-    )
+    layer = select_workflow_page()
 
     if layer.startswith("Find"):
         render_find_kols()
@@ -2117,7 +2389,9 @@ def render_social_monitor():
             if st.button(label, key=f"social-monitor-{mode}", width="stretch"):
                 with st.spinner(f"Running {label} monitor pipeline..."):
                     result = run_social_monitor_pipeline(mode)
-                if pipeline_run_succeeded(result):
+                if getattr(result, "status", "") == "partial":
+                    st.warning(f"{label} pipeline completed partially. Review failed sources before using the report.")
+                elif pipeline_run_succeeded(result):
                     st.success(f"{label} pipeline completed. Reload this page to read the new artifacts.")
                 else:
                     st.error(str(result) or f"{label} pipeline failed.")
@@ -2170,13 +2444,17 @@ def render_social_monitor():
             elif report.get("load_error"):
                 st.error(scope_message)
             else:
-                st.caption(f"{scope_message} File: {report['path']}")
+                st.caption(
+                    f"{scope_message} File: {_repository_artifact_reference(report['path'])}"
+                )
                 if not is_current:
                     st.warning("Historical cumulative context only. It does not change the current-window assessment above.")
                 st.markdown(report["content"])
 
     if mentions.get("exists") and mentions.get("is_current_window"):
-        st.caption(f"{mentions['scope_note']} File: {mentions['path']}")
+        st.caption(
+            f"{mentions['scope_note']} File: {_repository_artifact_reference(mentions['path'])}"
+        )
         st.caption("Evidence labels are read from processed records; this page does not calculate or duplicate sentiment scoring rules.")
         evidence_sections = social_monitor_evidence_sections(mentions.get("mentions", []))
         for section_name, rows in evidence_sections.items():
@@ -2193,6 +2471,79 @@ def render_social_monitor():
                 st.caption(f"No current-window {section_name.lower()} content was supplied.")
     elif mentions.get("exists"):
         st.info(f"{mentions.get('scope_note') or 'Processed evidence cannot be aligned to the current window.'} It is not shown as current evidence.")
+
+    st.subheader("Creator candidates from monitoring")
+    monitor_rows = mentions.get("mentions", []) if mentions.get("is_current_window") else []
+    candidate_rows, rejected_rows = monitor_candidate_review_rows(monitor_rows)
+    if candidate_rows:
+        candidate_frame = pd.DataFrame(candidate_rows)
+        visible_columns = [
+            "name",
+            "handle",
+            "platform",
+            "profile_url",
+            "evidence_url",
+            "evidence_title",
+            "confidence",
+            "target_unknown_fields",
+        ]
+        review_frame = candidate_frame[
+            [column for column in visible_columns if column in candidate_frame.columns]
+        ]
+        candidate_selection = st.dataframe(
+            review_frame,
+            width="stretch",
+            hide_index=True,
+            key="monitor_creator_candidate_table",
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config={
+                "profile_url": st.column_config.LinkColumn("Creator profile", display_text="Open"),
+                "evidence_url": st.column_config.LinkColumn("Mention evidence", display_text="Open"),
+                "confidence": st.column_config.NumberColumn("Confidence", format="%.2f"),
+            },
+        )
+        selected_mentions = [
+            monitor_rows[int(candidate_rows[index]["_mention_index"])]
+            for index in candidate_selection.selection.rows
+            if 0 <= index < len(candidate_rows)
+        ]
+        st.caption(
+            "Only traceable personal creator accounts with a public mention and profile are eligible. "
+            "Audience and demographic fields remain unknown until separately evidenced."
+        )
+        if st.button(
+            "Add selected to evidence review",
+            type="primary",
+            disabled=not bool(selected_mentions),
+        ):
+            from influencer_marketing_system.shared.monitor_candidate_bridge import bridge_monitor_mentions
+
+            bridge_result = bridge_monitor_mentions(
+                selected_mentions,
+                _load_store(),
+                source_file=_repository_artifact_reference(mentions.get("path", "")),
+            )
+            st.success(
+                f"Added {bridge_result['accepted_count']} creator(s) to Evidence review. "
+                "They are not scored until approved."
+            )
+    elif mentions.get("is_current_window"):
+        st.info("No current-window mentions have enough public author evidence to enter creator review.")
+    else:
+        st.info("Run the monitor or load an aligned current-window artifact before creating candidates.")
+
+    if rejected_rows:
+        with st.expander(f"Excluded monitor mentions ({len(rejected_rows)})", expanded=False):
+            st.caption("These records stay in monitoring; they are not silently treated as individual KOLs.")
+            st.dataframe(
+                pd.DataFrame(rejected_rows),
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open")
+                },
+            )
 
     st.subheader("L3 collaboration opportunities")
     l3_data, l3_error = load_saved_l3_data()
@@ -2527,44 +2878,67 @@ def render_find_kols():
             )
         action_col, demo_col = st.columns([2, 1])
         with action_col:
-            run_search = st.form_submit_button("Find KOLs", type="primary", use_container_width=True)
+            run_search = st.form_submit_button("Find KOLs", type="primary", width="stretch")
         with demo_col:
-            run_demo = st.form_submit_button("Offline demo", use_container_width=True)
+            run_demo = st.form_submit_button("Offline demo", width="stretch")
 
     if run_search or run_demo:
-        with st.spinner("Searching and checking public evidence..." if run_search else "Generating simulation shortlist..."):
-            try:
-                result = execute_team_quick_search(
-                    platform=platform_label.lower(),
-                    market=market,
-                    topic=topic,
-                    max_results=int(max_results),
-                    max_queries=int(max_queries),
-                    simulate=run_demo,
-                    targeting={
-                        "creator_types": [value.lower() for value in creator_types],
-                        "creator_age_band": "" if creator_age == "Any" else creator_age,
-                        "audience_age_band": "" if audience_age == "Any" else audience_age,
-                        "audience_focus": (
-                            "" if audience_focus == "Any" else audience_focus.lower().replace(" ", "_")
-                        ),
-                        "audience_interests": audience_interests,
-                        "content_language": (
-                            "" if content_language == "Any" else content_language.lower()
-                        ),
-                        "follower_min": follower_range[0] if follower_filter else None,
-                        "follower_max": follower_range[1] if follower_filter else None,
-                        "mode": "evidence_only" if targeting_mode == "Evidence only" else "rank_all",
-                    },
-                )
-            except Exception as exc:
-                st.error(f"Search failed: {str(exc)[:300]}")
-            else:
-                st.session_state["team_quick_search_result"] = result
+        action_label = "Searching public sources" if run_search else "Generating offline demo"
+        status = st.status(action_label, expanded=True)
+        progress = st.progress(10, text="Preparing search criteria")
+        status.write(f"Platform: {platform_label} | Market: {market} | Query budget: {max_queries}")
+        try:
+            progress.progress(30, text="Running bounded discovery and identity checks")
+            result = execute_team_quick_search(
+                platform=platform_label.lower(),
+                market=market,
+                topic=topic,
+                max_results=int(max_results),
+                max_queries=int(max_queries),
+                simulate=run_demo,
+                targeting={
+                    "creator_types": [value.lower() for value in creator_types],
+                    "creator_age_band": "" if creator_age == "Any" else creator_age,
+                    "audience_age_band": "" if audience_age == "Any" else audience_age,
+                    "audience_focus": (
+                        "" if audience_focus == "Any" else audience_focus.lower().replace(" ", "_")
+                    ),
+                    "audience_interests": audience_interests,
+                    "content_language": (
+                        "" if content_language == "Any" else content_language.lower()
+                    ),
+                    "follower_min": follower_range[0] if follower_filter else None,
+                    "follower_max": follower_range[1] if follower_filter else None,
+                    "mode": "evidence_only" if targeting_mode == "Evidence only" else "rank_all",
+                },
+            )
+        except Exception as exc:
+            progress.progress(100, text="Search failed")
+            status.update(label="Search failed", state="error", expanded=True)
+            st.error(f"Search failed: {str(exc)[:300]}")
+        else:
+            st.session_state["team_quick_search_result"] = result
+            run_record = load_search_run(str(result.get("run_id") or ""))
+            completion = search_run_ui_state(run_record)
+            candidate_count = len(result.get("rows", []))
+            status.write(f"Found {candidate_count} review candidates.")
+            progress.progress(100, text=str(completion["progress_text"]))
+            status.update(
+                label=str(completion["label"]),
+                state=str(completion["state"]),
+                expanded=bool(completion["expanded"]),
+            )
 
+    render_recent_search_history()
     result = st.session_state.get("team_quick_search_result")
     if not result:
         return
+
+    run_record = load_search_run(str(result.get("run_id") or ""))
+    if run_record and run_record.get("status") == "partial":
+        st.warning("This search completed partially. Use the available candidates, but review failed source diagnostics.")
+    elif run_record and run_record.get("status") == "failed":
+        st.error(f"This search run failed: {run_record.get('error') or 'source unavailable'}")
 
     rows = result.get("rows", [])
     excluded_rows = result.get("excluded_rows", [])
@@ -2608,13 +2982,28 @@ def render_find_kols():
         ("Filtered Non-KOL", str(len(excluded_rows)), "IBD, brand, media or organization"),
     ]
     metric_grid(cards)
-    st.caption(f"Source: {mode_label} · Content evidence: {evidence_count}/{len(rows)} · No paid API required")
+    run_label = str(result.get("run_id") or "")[:12]
+    st.caption(
+        f"Source: {mode_label} · Content evidence: {evidence_count}/{len(rows)} · "
+        f"Run: {run_label or 'not recorded'} · No paid API required"
+    )
 
     if is_demo:
         st.warning("Simulation only: all accounts are synthetic and were not added to the candidate pool.")
-    elif not rows:
-        st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
-    else:
+    if not rows:
+        if targeting.get("mode") == "evidence_only":
+            constraints = active_targeting_constraints(targeting)
+            st.warning(
+                "Evidence-only returned no candidates because every selected field requires public support. "
+                "Switch to Rank all to keep candidates with unknown fields for manual review."
+            )
+            if constraints:
+                st.caption("Active constraints: " + " | ".join(constraints))
+            if excluded_rows:
+                st.caption(f"{len(excluded_rows)} non-KOL or ineligible account(s) were filtered separately below.")
+        else:
+            st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
+    elif not is_demo:
         st.info("The primary shortlist excludes classified IBD, brand, media and organization accounts.")
     if targeting_active:
         st.caption(
@@ -2678,7 +3067,7 @@ def render_find_kols():
                 file_name=path.name or f"kol_shortlist.{key[:3]}",
                 mime=mime,
                 disabled=not bool(payload),
-                use_container_width=True,
+                width="stretch",
             )
 
     if excluded_rows:
@@ -2706,10 +3095,14 @@ def render_find_kols():
             )
 
     warnings = result.get("warnings", [])
-    if warnings and not is_demo:
-        with st.expander("Search notes", expanded=False):
+    queries = result.get("queries", [])
+    if warnings or queries:
+        with st.expander("Search diagnostics", expanded=not bool(rows)):
+            if queries:
+                st.caption(f"Executed {len(queries)} public search quer{'y' if len(queries) == 1 else 'ies'}.")
+                st.dataframe(pd.DataFrame({"query": queries}), hide_index=True, width="stretch")
             for warning in warnings:
-                st.write(warning)
+                st.warning(str(warning))
 
 
 def render_discover_new_kols():
@@ -2718,6 +3111,9 @@ def render_discover_new_kols():
         "查看公开搜索、skill artifacts、导入文件等来源产生的新候选。Discovery candidates 与 Historical Library 分开展示。",
         "Candidate view",
     )
+    flash = st.session_state.pop("discovery_review_flash", "")
+    if flash:
+        st.success(flash)
     with st.expander("Skill-powered discovery / 调用之前的 KOL skill 能力", expanded=True):
         st.caption(
             "默认先解析 free-channel-prospector/brand-kol 留在 KOL_PR/ 的历史产物；"
@@ -2746,7 +3142,13 @@ def render_discover_new_kols():
         )
         if st.button("Run Skill-Powered Discovery", type="primary"):
             queries = [line.strip() for line in skill_query_text.splitlines() if line.strip()]
-            with st.spinner("正在调用 brand-KOL skill artifacts / public-web discovery..."):
+            status = st.status("Running skill-powered discovery", expanded=True)
+            progress = st.progress(15, text="Preparing skill artifacts and search inputs")
+            status.write(
+                f"Platform: {skill_platform} | Market: {skill_market} | Maximum candidates: {int(skill_max_results)}"
+            )
+            try:
+                progress.progress(35, text="Reading artifacts and querying enabled public sources")
                 output = run_skill_powered_discovery(
                     platform=skill_platform,
                     market=skill_market,
@@ -2757,11 +3159,18 @@ def render_discover_new_kols():
                     search_results_file=skill_search_file,
                     queries=queries if (skill_live_web or skill_firecrawl) else [],
                 )
+            except Exception as exc:
+                output = f"Error: {str(exc)[:300]}"
+            progress.progress(100, text="Discovery run finished")
             st.session_state["skill_discovery_output"] = output
             if output.startswith("Error:"):
+                status.update(label="Discovery failed", state="error", expanded=True)
                 st.error(output[:1000])
             else:
-                st.success("Discovery complete. Candidates were written to the discovery pool.")
+                status.update(label="Discovery complete", state="complete", expanded=False)
+                st.session_state["discovery_review_flash"] = (
+                    "Discovery complete. Review the evidence table before approving candidates."
+                )
                 st.rerun()
         if st.session_state.get("skill_discovery_output"):
             with st.expander("Last skill discovery log", expanded=False):
@@ -2789,9 +3198,11 @@ def render_discover_new_kols():
             or profile_url.rstrip("/").lower() in history_urls
         )
         rows.append({
+            "creator_id": row.get("creator_id", ""),
             "name": row.get("name", ""),
             "handle": row.get("handle", ""),
             "profile_url": profile_url,
+            "evidence_url": _first_link(row.get("evidence_url")) or _first_link(row.get("evidence_links")),
             "platform": row.get("platform", ""),
             "followers": row.get("followers", ""),
             "market": row.get("market", ""),
@@ -2810,39 +3221,143 @@ def render_discover_new_kols():
             "observed_or_inferred": row.get("observed_or_inferred", ""),
             "already_in_history": in_history,
             "library_context": "history+candidate" if in_history else "candidate",
+            "review_status": discovery_review_status(row, already_in_history=in_history),
+            "review_reason": row.get("review_reason", ""),
+            "reviewer": row.get("reviewer", ""),
+            "reviewed_at": row.get("reviewed_at", ""),
         })
 
+    review_counts = {
+        status: sum(row["review_status"] == status for row in rows)
+        for status in ("Pending", "Needs evidence", "Approved", "Rejected")
+    }
     metric_grid([
         ("Discovery Candidates", str(len(rows)), "New discovery artifact rows"),
-        ("Already in History", str(sum(1 for r in rows if r["already_in_history"])), "Matched by creator_id or profile_url"),
-        ("Needs Review", str(instagram_quality.get("needs_review_count", 0)), "From discovery quality summary"),
-        ("Missing Followers", f"{instagram_quality.get('missing_followers_ratio', 0) * 100:.0f}%", "Enrichment gap"),
+        ("Pending Review", str(review_counts["Pending"]), "Evidence available for a decision"),
+        ("Needs Evidence", str(review_counts["Needs evidence"]), "Missing or uncertain public support"),
+        ("Approved", str(review_counts["Approved"]), "Already available to analysis"),
     ])
-    st.caption("候选进入这里不代表已进入历史库或 outreach；需要 L1/L2/L3 验证后再转入运营。")
+    st.caption(
+        "Select candidates, record a review decision, and keep the reason auditable. "
+        "Only Approved creators enter L2/L3 scoring inputs."
+    )
 
     if rows:
         df = pd.DataFrame(rows)
+        filter_col, source_col = st.columns(2)
+        with filter_col:
+            review_states = st.segmented_control(
+                "Review status",
+                ["Pending", "Needs evidence", "Approved", "Rejected"],
+                default=["Pending", "Needs evidence", "Approved", "Rejected"],
+                selection_mode="multi",
+                key="discovery_review_status_filter",
+                width="stretch",
+            )
         source_options = sorted([s for s in df["candidate_source"].dropna().unique() if s])
-        selected_sources = st.multiselect("来源 / Source", source_options, default=source_options)
+        with source_col:
+            selected_sources = st.multiselect("来源 / Source", source_options, default=source_options)
+        if review_states:
+            df = df[df["review_status"].isin(review_states)]
+        else:
+            df = df.iloc[0:0]
         if selected_sources:
             df = df[df["candidate_source"].isin(selected_sources)]
         cols = [
-            "name", "handle", "profile_url", "platform", "followers", "market",
+            "creator_id", "review_status", "name", "handle", "profile_url", "evidence_url", "platform", "followers", "market",
             "account_type", "kol_eligibility", "account_type_reason",
             "target_match_status", "target_match_score", "target_evidence_coverage",
             "target_match_reasons", "target_unknown_fields",
             "content_categories", "candidate_source", "confidence",
             "observed_or_inferred", "library_context", "already_in_history",
+            "review_reason", "reviewer", "reviewed_at",
         ]
-        st.dataframe(
-            df[cols],
+        review_frame = df[cols].reset_index(drop=True)
+        selection = st.dataframe(
+            review_frame,
             width="stretch",
+            hide_index=True,
+            key="discovery_evidence_review_table",
+            on_select="rerun",
+            selection_mode="multi-row",
             column_config={
+                "creator_id": None,
+                "review_status": st.column_config.TextColumn("Review status"),
                 "profile_url": st.column_config.LinkColumn("主页 / Profile", display_text="打开"),
+                "evidence_url": st.column_config.LinkColumn("证据 / Evidence", display_text="打开"),
                 "already_in_history": st.column_config.CheckboxColumn("In history"),
                 "confidence": st.column_config.NumberColumn("置信度", format="%.2f"),
             },
         )
+        selected_indices = list(selection.selection.rows)
+        selected_records = [
+            review_frame.iloc[index].to_dict()
+            for index in selected_indices
+            if 0 <= index < len(review_frame)
+        ]
+        selected_ids = [
+            str(row["creator_id"])
+            for row in selected_records
+            if row.get("creator_id")
+            and row.get("review_status") != "Approved"
+        ]
+        decision_label = st.segmented_control(
+            "Review decision",
+            ["Approve", "Needs evidence", "Reject"],
+            default="Approve",
+            required=True,
+            key="discovery_review_decision",
+            width="stretch",
+        )
+        reason = st.text_input(
+            "Review reason",
+            key="discovery_review_reason",
+            placeholder="Required for Needs evidence or Reject",
+        )
+        reviewer = st.text_input(
+            "Reviewer",
+            value="team",
+            key="discovery_review_reviewer",
+        )
+        review_status = {
+            "Approve": "approved",
+            "Needs evidence": "needs_evidence",
+            "Reject": "rejected",
+        }[decision_label]
+        reason_required = review_status in {"needs_evidence", "rejected"}
+        if selected_records:
+            decision_phrase = {
+                "approved": "approved for analysis",
+                "needs_evidence": "marked as needing evidence",
+                "rejected": "rejected",
+            }[review_status]
+            st.caption(
+                f"Selected {len(selected_records)} row(s); {len(selected_ids)} can be {decision_phrase}."
+            )
+        action_label = {
+            "approved": "Approve selected for L2/L3",
+            "needs_evidence": "Mark selected as Needs evidence",
+            "rejected": "Reject selected",
+        }[review_status]
+        if st.button(
+            action_label,
+            type="primary",
+            disabled=not bool(selected_ids) or (reason_required and not reason.strip()),
+        ):
+            reviewed = _load_store().review_discovery_candidates(
+                selected_ids,
+                review_status,
+                reason=reason,
+                reviewer=reviewer,
+            )
+            if review_status == "approved":
+                message = f"Approved {reviewed} creator(s). They are now available in L1, L2 and L3."
+            elif review_status == "needs_evidence":
+                message = f"Marked {reviewed} creator(s) as Needs evidence."
+            else:
+                message = f"Rejected {reviewed} creator(s); the decision remains in the audit log."
+            st.session_state["discovery_review_flash"] = message
+            st.rerun()
     else:
         st.info("暂无 discovery candidates。可在 L1 Collection 选择 Instagram 或导入 search results CSV 生成候选。")
         st.dataframe([], width="stretch")
@@ -2871,12 +3386,382 @@ def render_discover_new_kols():
             st.caption("No discovery quality summary found.")
 
 
-def render_similar_creators():
-    page_header(
-        "Similar Creators",
-        "从 Historical Library 与 Discovery Candidates 中查找相似创作者，并显示来源、候选/历史上下文和 profile_url。",
-        "Similarity view",
+def _render_lookalike_results(result: dict | None) -> None:
+    if not result:
+        return
+    rows = result.get("rows") or []
+    seed = result.get("seed") or {}
+    cards = [
+        ("Seed", str(seed.get("name") or seed.get("handle") or "Submitted KOL"), str(seed.get("platform") or "")),
+        ("Candidates", str(len(rows)), "New public-web recall"),
+        ("Search topics", str(len(result.get("topics") or [])), ", ".join(result.get("topics") or [])[:100]),
+        ("Source", str(result.get("source_mode") or "public web"), "Evidence review required"),
+    ]
+    metric_grid(cards)
+    warnings = result.get("warnings") or []
+    if warnings:
+        st.warning(" | ".join(str(value) for value in warnings))
+    if not rows:
+        st.info("No lookalike candidates passed the current identity and evidence checks.")
+        return
+    frame = pd.DataFrame(rows)
+    visible = [
+        "name",
+        "handle",
+        "platform",
+        "market",
+        "similarity_score",
+        "replacement_score",
+        "replacement_basis",
+        "similarity_confidence",
+        "similarity_reasons",
+        "similarity_unknown_fields",
+        "followers",
+        "profile_url",
+        "evidence_url",
+        "account_type",
+        "kol_eligibility",
+    ]
+    st.dataframe(
+        frame[[column for column in visible if column in frame.columns]],
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "profile_url": st.column_config.LinkColumn("Profile", display_text="Open"),
+            "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
+            "similarity_score": st.column_config.ProgressColumn(
+                "Similarity", min_value=0, max_value=100, format="%.1f"
+            ),
+            "replacement_score": st.column_config.ProgressColumn(
+                "Replacement proxy", min_value=0, max_value=100, format="%.1f"
+            ),
+            "similarity_confidence": st.column_config.ProgressColumn(
+                "Evidence coverage", min_value=0, max_value=1, format="%.2f"
+            ),
+        },
     )
+    st.caption(
+        "Similarity and replacement fit are separate. Missing public fields lower evidence coverage and are not scored as poor performance."
+    )
+
+
+def _target_platform_value(label: str, seed_platform: str) -> str:
+    return seed_platform if label == "Same as seed" else label.lower()
+
+
+def _render_external_seed_search() -> None:
+    st.subheader("Find lookalikes from a KOL link")
+    st.caption("Submit a creator profile. The system builds a public-evidence seed and recalls new candidates.")
+    with st.form("external_seed_lookalike_form"):
+        seed_url = st.text_input(
+            "KOL profile link",
+            placeholder="https://www.youtube.com/@creator",
+        )
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            market = st.selectbox(
+                "Market",
+                ["North America", "United States", "Canada", "Europe", "United Kingdom", "Global"],
+                key="external_seed_market",
+            )
+        with c2:
+            target_platform = st.selectbox(
+                "Target platform",
+                ["Same as seed", "YouTube", "Instagram", "TikTok"],
+                key="external_seed_platform",
+            )
+        with c3:
+            max_results = st.select_slider(
+                "Shortlist size",
+                options=[10, 20, 30, 50],
+                value=20,
+                key="external_seed_size",
+            )
+        user_topics = st.text_input(
+            "What should be similar",
+            placeholder="urban cycling reviews, e-bike safety, commuter lifestyle",
+            help="Optional when public seed content exposes usable topics. Add terms when Instagram or TikTok evidence is thin.",
+        )
+        max_queries = st.select_slider(
+            "Public search queries",
+            options=[4, 6, 8, 10, 12],
+            value=6,
+            key="external_seed_queries",
+        )
+        submitted = st.form_submit_button(
+            "Find similar KOLs",
+            type="primary",
+            icon=":material/person_search:",
+            width="stretch",
+        )
+    if submitted:
+        if not seed_url.strip():
+            st.error("Enter a YouTube, Instagram or TikTok creator profile link.")
+        else:
+            from influencer_marketing_system.layer1_collection.lookalike_discovery import (
+                detect_seed_platform,
+                run_lookalike_search,
+            )
+
+            try:
+                seed_platform = detect_seed_platform(seed_url)
+                with st.status("Building seed profile and searching public sources", expanded=True) as status:
+                    status.write("Reading public profile and representative content evidence.")
+                    result = run_lookalike_search(
+                        seed_url=seed_url,
+                        target_platform=_target_platform_value(target_platform, seed_platform),
+                        market=market,
+                        user_topics=user_topics,
+                        max_results=int(max_results),
+                        max_queries=int(max_queries),
+                        data_root=_DATA_DIR,
+                        persist_candidates=True,
+                    ).to_dict()
+                    status.write(f"Ranked {len(result.get('rows') or [])} review candidates.")
+                    status.update(label="Lookalike search complete", state="complete", expanded=False)
+                st.session_state["external_lookalike_result"] = result
+            except Exception as exc:
+                st.error(f"Lookalike search failed: {str(exc)[:320]}")
+    _render_lookalike_results(st.session_state.get("external_lookalike_result"))
+
+
+def _review_number(label: str, key: str, *, max_value: float | None = None) -> float | None:
+    return st.number_input(
+        label,
+        min_value=0.0,
+        max_value=max_value,
+        value=None,
+        step=1.0,
+        placeholder="Not recorded",
+        key=key,
+    )
+
+
+def _render_collaboration_review_form(history: pd.DataFrame) -> None:
+    from influencer_marketing_system.shared.collaboration_reviews import CollaborationReviewStore
+
+    with st.expander("Add completed collaboration review", expanded=False):
+        if history.empty:
+            st.info("Approve at least one creator into the historical library before recording collaboration results.")
+            return
+        records = history.to_dict("records")
+        options = {
+            f"{row.get('name') or row.get('handle')} · {row.get('platform')}": row
+            for row in records
+            if row.get("creator_id")
+        }
+        with st.form("collaboration_review_form"):
+            selected = st.selectbox("Collaborated KOL", list(options), key="review_creator")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                objective = st.selectbox(
+                    "Campaign objective",
+                    ["awareness", "review_authority", "conversion", "competitor_audience"],
+                )
+                campaign_name = st.text_input("Campaign name")
+                product = st.text_input("Product")
+            with c2:
+                market = st.text_input("Market", value=str(options[selected].get("market") or ""))
+                collaboration_type = st.selectbox(
+                    "Collaboration type",
+                    ["product_seeding", "paid_review", "sponsored_content", "ambassador", "other"],
+                )
+                completed_at = st.date_input("Completed at", value=datetime.now().date())
+            with c3:
+                primary_metric_name = st.text_input(
+                    "Primary metric",
+                    placeholder="Views, conversions, qualified engagements",
+                )
+                actual = _review_number("Actual result", "review_actual")
+                target = _review_number("Target result", "review_target")
+            m1, m2 = st.columns(2)
+            with m1:
+                cost_actual = _review_number("Actual cost per result", "review_cost_actual")
+                cost_target = _review_number("Target cost per result", "review_cost_target")
+                cost_usd = _review_number("Total cost USD", "review_cost_usd")
+            with m2:
+                content_quality = _review_number("Content quality score", "review_content_quality", max_value=100.0)
+                execution = _review_number("Execution score", "review_execution", max_value=100.0)
+                brand_fit = _review_number("Brand fit score", "review_brand_fit", max_value=100.0)
+            evidence_links = st.text_area(
+                "Evidence links",
+                placeholder="One public report or content URL per line",
+            )
+            notes = st.text_area("Review notes")
+            compliance_risk = st.checkbox("Compliance or brand-safety risk")
+            reviewer = st.text_input("Reviewer", placeholder="KOL team")
+            save_review = st.form_submit_button(
+                "Score and save review",
+                type="primary",
+                icon=":material/check_circle:",
+            )
+        if save_review:
+            creator = options[selected]
+            try:
+                saved = CollaborationReviewStore(_DATA_DIR).upsert_review(
+                    {
+                        "creator_id": creator.get("creator_id"),
+                        "creator_name": creator.get("name"),
+                        "platform": creator.get("platform"),
+                        "profile_url": creator.get("profile_url"),
+                        "campaign_name": campaign_name,
+                        "campaign_objective": objective,
+                        "product": product,
+                        "market": market,
+                        "collaboration_type": collaboration_type,
+                        "completed_at": completed_at.isoformat(),
+                        "cost_usd": cost_usd,
+                        "primary_metric_name": primary_metric_name,
+                        "primary_metric_actual": actual,
+                        "primary_metric_target": target,
+                        "cost_per_result_actual": cost_actual,
+                        "cost_per_result_target": cost_target,
+                        "content_quality_score": content_quality,
+                        "execution_score": execution,
+                        "brand_fit_score": brand_fit,
+                        "compliance_risk": compliance_risk,
+                        "evidence_links": evidence_links,
+                        "notes": notes,
+                        "reviewer": reviewer,
+                    }
+                )
+            except Exception as exc:
+                st.error(f"Review could not be saved: {str(exc)[:260]}")
+            else:
+                st.success(f"Saved collaboration review for {saved.creator_name or saved.creator_id}.")
+                st.rerun()
+
+
+def _quality_member_seed(member, combined: pd.DataFrame):
+    from influencer_marketing_system.shared.models import CreatorProfile
+
+    if not combined.empty and "creator_id" in combined.columns:
+        matching = combined[combined["creator_id"].astype(str) == member.creator_id]
+        if not matching.empty:
+            profile = CreatorProfile.from_dict(matching.iloc[0].to_dict())
+            profile.account_type = profile.account_type or "creator"
+            profile.kol_eligibility = "eligible"
+            return profile
+    return CreatorProfile(
+        creator_id=member.creator_id,
+        name=member.creator_name,
+        platform=member.platform,
+        profile_url=member.profile_url,
+        market=member.market,
+        content_categories=[value for value in (member.product, member.campaign_objective) if value],
+        account_type="creator",
+        kol_eligibility="eligible",
+        confidence=member.evidence_confidence,
+        source="quality_pool",
+    )
+
+
+def _render_quality_pool_search() -> None:
+    from influencer_marketing_system.shared.collaboration_reviews import CollaborationReviewStore
+
+    history = load_historical_library()
+    _render_collaboration_review_form(history)
+    store = CollaborationReviewStore(_DATA_DIR)
+    members = store.load_quality_pool()
+    st.subheader("Quality pool")
+    if not members:
+        st.info(
+            "No promising or proven creators yet. Add a completed collaboration review with outcome evidence to build the pool."
+        )
+        return
+    pool_rows = [member.__dict__ for member in members]
+    st.dataframe(
+        pd.DataFrame(pool_rows)[
+            [
+                "creator_name",
+                "platform",
+                "campaign_objective",
+                "product",
+                "market",
+                "quality_score",
+                "evidence_confidence",
+                "collaboration_count",
+                "grade",
+                "cooldown_until",
+            ]
+        ],
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "quality_score": st.column_config.ProgressColumn("Outcome quality", min_value=0, max_value=100),
+            "evidence_confidence": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1),
+        },
+    )
+    labels = {
+        f"{member.creator_name or member.creator_id} · {member.campaign_objective} · {member.grade}": member
+        for member in members
+    }
+    with st.form("quality_pool_lookalike_form"):
+        selected_label = st.selectbox("Quality-pool seed", list(labels))
+        selected_member = labels[selected_label]
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            target_platform = st.selectbox(
+                "Target platform",
+                ["Same as seed", "YouTube", "Instagram", "TikTok"],
+                key="pool_target_platform",
+            )
+        with c2:
+            market = st.text_input("Target market", value=selected_member.market or "Global")
+        with c3:
+            max_results = st.select_slider(
+                "Shortlist size",
+                options=[10, 20, 30, 50],
+                value=20,
+                key="pool_result_size",
+            )
+        topics = st.text_input(
+            "What should be similar",
+            value=selected_member.product,
+            placeholder="Product, content style or audience interests",
+        )
+        exclude_cooldown = st.checkbox(
+            "Exclude creators currently in collaboration cooldown",
+            value=True,
+        )
+        run_search = st.form_submit_button(
+            "Expand from quality pool",
+            type="primary",
+            icon=":material/hub:",
+            width="stretch",
+        )
+    if run_search:
+        from influencer_marketing_system.layer1_collection.lookalike_discovery import run_lookalike_search
+
+        seed_profile = _quality_member_seed(selected_member, load_combined_creator_pool())
+        excluded_ids = {
+            member.creator_id
+            for member in members
+            if exclude_cooldown
+            and member.cooldown_until
+            and member.cooldown_until >= datetime.now().date().isoformat()
+        }
+        try:
+            with st.status("Expanding from the selected quality-pool seed", expanded=True) as status:
+                result = run_lookalike_search(
+                    seed_profile=seed_profile,
+                    target_platform=_target_platform_value(target_platform, seed_profile.platform),
+                    market=market,
+                    user_topics=topics,
+                    max_results=int(max_results),
+                    data_root=_DATA_DIR,
+                    persist_candidates=True,
+                    excluded_creator_ids=excluded_ids,
+                ).to_dict()
+                status.write(f"Ranked {len(result.get('rows') or [])} new review candidates.")
+                status.update(label="Quality-pool expansion complete", state="complete", expanded=False)
+            st.session_state["pool_lookalike_result"] = result
+        except Exception as exc:
+            st.error(f"Quality-pool expansion failed: {str(exc)[:320]}")
+    _render_lookalike_results(st.session_state.get("pool_lookalike_result"))
+
+
+def _render_existing_pool_similarity() -> None:
     profiles = load_historical_library()
     discovery_candidates, load_error = load_discovery_candidates()
     if load_error:
@@ -2902,7 +3787,9 @@ def render_similar_creators():
         return
 
     from influencer_marketing_system.shared.models import CreatorProfile as CP
-    from influencer_marketing_system.layer3_outreach.recommendation.similarity import find_similar_creators
+    from influencer_marketing_system.layer3_outreach.recommendation.similarity import (
+        calculate_creator_similarity_detail,
+    )
 
     profiles_data = [CP.from_dict(row) for row in combined_rows]
     context = {
@@ -2919,7 +3806,15 @@ def render_similar_creators():
     min_score = st.slider("最低相似度 / Min similarity", 0.0, 1.0, 0.2, 0.05)
     top_n = st.slider("结果数量 / Results", 3, 25, 10, 1)
     target = options[selected_label]
-    similar = find_similar_creators(target, profiles_data, top_n=top_n, min_score=min_score)
+    similar = []
+    for candidate in profiles_data:
+        if candidate.creator_id == target.creator_id:
+            continue
+        detail = calculate_creator_similarity_detail(target, candidate)
+        if detail["similarity_score"] / 100 >= min_score:
+            similar.append((candidate, detail))
+    similar.sort(key=lambda item: (item[1]["rank_score"], item[1]["similarity_score"]), reverse=True)
+    similar = similar[:top_n]
     if similar:
         rows = add_context_and_link_columns([
             {
@@ -2930,9 +3825,12 @@ def render_similar_creators():
                 "followers": c.followers,
                 "market": c.market,
                 "content_categories": "|".join(c.content_categories or []),
-                "similarity": round(s * 100, 1),
+                "similarity": detail["similarity_score"],
+                "evidence_coverage": detail["evidence_coverage"],
+                "similarity_reasons": "；".join(detail["reasons"]),
+                "unknown_fields": "|".join(detail["unknown_dimensions"]),
             }
-            for c, s in similar
+            for c, detail in similar
         ], context)
         st.dataframe(
             pd.DataFrame(rows),
@@ -2940,10 +3838,34 @@ def render_similar_creators():
             column_config={
                 "profile_url": st.column_config.LinkColumn("主页 / Profile", display_text="打开"),
                 "similarity": st.column_config.NumberColumn("相似度", format="%.1f%%"),
+                "evidence_coverage": st.column_config.ProgressColumn(
+                    "Evidence coverage", min_value=0, max_value=1
+                ),
             },
         )
     else:
         st.info("未找到达到当前阈值的相似创作者。")
+
+
+def render_similar_creators():
+    page_header(
+        "Lookalike creators",
+        "Use a submitted creator or an evidence-backed quality-pool member to discover new KOL candidates.",
+        "Seed discovery",
+    )
+    mode = st.segmented_control(
+        "Discovery mode",
+        ["KOL link", "Quality pool", "Compare current pool"],
+        default="KOL link",
+        required=True,
+        width="stretch",
+    )
+    if mode == "KOL link":
+        _render_external_seed_search()
+    elif mode == "Quality pool":
+        _render_quality_pool_search()
+    else:
+        _render_existing_pool_similarity()
 
 
 def render_recommended_for_lumos():
@@ -3382,6 +4304,13 @@ def render_layer1():
                 | ((filtered["followers_int"] >= follower_min) & (filtered["followers_int"] <= follower_max))
             ]
 
+        engagement_rates = creator_engagement_rate_map(_load_store().load_content_metrics())
+        if "creator_id" in filtered.columns:
+            filtered["avg_engagement_rate"] = filtered["creator_id"].map(engagement_rates)
+            known_in_range = filtered["avg_engagement_rate"].between(er_min, er_max, inclusive="both")
+            keep_unknown = er_min == 0.0 and er_max == 20.0
+            filtered = filtered[known_in_range | (filtered["avg_engagement_rate"].isna() & keep_unknown)]
+
         # Platform filter from L1 platform selection
         if "l1_platforms" in st.session_state and st.session_state.l1_platforms:
             allowed = [p.lower() for p in st.session_state.l1_platforms]
@@ -3412,7 +4341,7 @@ def render_layer1():
         display_cols = [c for c in display_cols if c in display_df.columns]
         st.dataframe(
             display_df[display_cols],
-            use_container_width=True,
+            width="stretch",
             column_config={
                 "profile_url": st.column_config.LinkColumn("主页链接", display_text="打开"),
             },
@@ -3516,7 +4445,17 @@ def render_layer2():
                 st.plotly_chart(fig, width="stretch")
 
                 top10 = df_cr.head(10).copy()
-                dim_fig = px.bar(top10, x="name", y=["content_quality_score", "content_spread_score", "audience_match_score"],
+                score_dimensions = [
+                    column
+                    for column in (
+                        "content_quality_score",
+                        "content_spread_score",
+                        "audience_match_score",
+                        "skill_score",
+                    )
+                    if column in top10.columns
+                ]
+                dim_fig = px.bar(top10, x="name", y=score_dimensions,
                     title="Top 10 四维评分拆解", labels={"name": "创作者", "value": "评分"},
                     height=400, barmode="group")
                 dim_fig.update_layout(xaxis_tickangle=-45, legend_title_text="维度")
@@ -3547,23 +4486,10 @@ def render_layer2():
                 st.subheader("Key insights")
                 for ins in insights:
                     st.markdown(f"- {ins}")
-            if brand_comp and HAS_PLOTLY:
-                import plotly.graph_objects as go
-                brands = [c["brand"] for c in brand_comp[:8]]
-                dims = ["评测占位", "科技叙事", "安全叙事", "社媒活跃度", "PR能见度"]
-                fig = go.Figure()
-                for c in brand_comp[:8]:
-                    strategy = str(c.get("strategy", "")); content = str(c.get("content_style", ""))
-                    scores = [50, 50, 50, 50, 50]
-                    if "评测" in strategy or "Review" in content: scores[0] = 85
-                    if "Technology" in content: scores[1] = 80
-                    if "Safety" in content or "安全" in strategy: scores[2] = 80
-                    if c.get("kol_count", 0) > 3: scores[3] = min(100, 75 + c.get("kol_count", 0) * 5)
-                    if "PR" in content or "media" in str(c.get("strength", "")).lower(): scores[4] = 70
-                    fig.add_trace(go.Scatterpolar(r=scores, theta=dims, name=c["brand"], fill="toself", opacity=0.6))
-                fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
-                    title="竞品策略对比雷达图", height=500)
-                st.plotly_chart(fig, width="stretch")
+            if brand_comp:
+                st.caption(
+                    "Competitor comparisons show stored evidence fields only. No synthetic radar scores are generated."
+                )
         else:
             st.info("Run L2 analysis to view competitor comparison.")
 
@@ -3599,10 +4525,10 @@ def render_layer2():
 
     with tab4:
         st.subheader("Generate analysis report")
-        st.selectbox("报告模板", ["标准分析报告", "执行简报", "战役复盘"], key="l2_report_template")
-        if st.button("📄 生成报告", key="l2_gen_report", type="primary"):
+        st.caption("Standard evidence report with objective scores, evidence coverage, and data-quality notes.")
+        if st.button("Generate Report", key="l2_gen_report", type="primary"):
             if not l2:
-                st.warning("请先点击「🔄 运行 L2 分析」生成数据")
+                st.warning("Run L2 Analysis first to generate report data.")
             else:
                 report_md = _generate_report(l2, profiles)
                 st.success("Report generated")
@@ -3626,13 +4552,31 @@ def _generate_report(l2: dict, profiles_df: pd.DataFrame) -> str:
         "## 1. 执行摘要",
     ]
     if creator_results:
+        def known_average(field: str) -> float | None:
+            values = []
+            for creator in creator_results:
+                try:
+                    value = creator.get(field)
+                    if value is not None:
+                        values.append(float(value))
+                except (TypeError, ValueError):
+                    continue
+            return sum(values) / len(values) if values else None
+
         top = creator_results[0]
         lines.append(f"- 综合评分最高：**{top['name']}** ({top['composite_score']:.1f}分)")
         lines.append(f"- 分析KOL总数：{len(creator_results)} 人")
-        avg_q = sum(c.get("content_quality_score", 0) for c in creator_results) / max(len(creator_results), 1)
-        avg_s = sum(c.get("content_spread_score", 0) for c in creator_results) / max(len(creator_results), 1)
-        avg_a = sum(c.get("audience_match_score", 0) for c in creator_results) / max(len(creator_results), 1)
-        lines.append(f"- 均质量：{avg_q:.1f} | 均传播：{avg_s:.1f} | 均受众：{avg_a:.1f}")
+        averages = {
+            "质量": known_average("content_quality_score"),
+            "传播": known_average("content_spread_score"),
+            "受众": known_average("audience_match_score"),
+        }
+        lines.append(
+            "- " + " | ".join(
+                f"均{label}：{value:.1f}" if value is not None else f"均{label}：未知"
+                for label, value in averages.items()
+            )
+        )
     comp_insights = competitor.get("insights", [])
     if comp_insights:
         lines.append("\n## 2. 竞品策略洞察")
@@ -3692,6 +4636,9 @@ def render_layer3():
         "Prioritize creators by objective, evidence quality, budget range, and next operational action.",
         "Outreach layer",
     )
+    flash = st.session_state.pop("l3_flash", "")
+    if flash:
+        st.success(flash)
     health = load_pipeline_health()
     render_pipeline_health(health, ("outreach_results", "analysis_results", "creator_profiles.tsv", "candidate db", "l3"))
 
@@ -3823,7 +4770,10 @@ def render_layer3():
         if db_load_error:
             st.error(db_load_error)
         else:
-            from influencer_marketing_system.layer3_outreach.pool_manager.candidate_db import CandidateDB
+            from influencer_marketing_system.layer3_outreach.pool_manager.candidate_db import (
+                STATUS_FLOW,
+                CandidateDB,
+            )
             db = CandidateDB(db_path=_DATA_DIR / "candidates.db")
 
         if candidates:
@@ -3864,17 +4814,38 @@ def render_layer3():
             # Status update
             st.divider()
             st.subheader("Status update")
-            sel_name = st.selectbox("选择创作者", [c["name"] for c in candidates])
-            selected_ops = next((c for c in candidates if c["name"] == sel_name), candidates[0])
-            new_status = st.selectbox("新状态", ["contacted", "negotiating", "active", "completed", "declined"])
-            if st.button("Update Status"):
+            candidates_by_id = {str(candidate["creator_id"]): candidate for candidate in candidates}
+            selected_id = st.selectbox(
+                "选择创作者",
+                list(candidates_by_id),
+                format_func=lambda creator_id: " · ".join(
+                    value
+                    for value in (
+                        str(candidates_by_id[creator_id].get("name") or creator_id),
+                        str(candidates_by_id[creator_id].get("platform") or ""),
+                        str(candidates_by_id[creator_id].get("handle") or creator_id),
+                    )
+                    if value
+                ),
+            )
+            selected_ops = candidates_by_id[selected_id]
+            current_status = str(selected_ops.get("outreach_status") or "candidate")
+            allowed_statuses = STATUS_FLOW.get(current_status, [])
+            new_status = st.selectbox(
+                "新状态",
+                allowed_statuses or ["No valid transition"],
+                disabled=not bool(allowed_statuses),
+            )
+            if st.button("Update Status", disabled=not bool(allowed_statuses)):
                 ok = db.update_status(
                     selected_ops["creator_id"],
                     new_status,
                     f"Updated via UI at {datetime.now().isoformat()}",
                 )
                 if ok:
-                    st.success(f"已更新 {sel_name} → {new_status}")
+                    st.session_state["l3_flash"] = (
+                        f"Updated {selected_ops.get('name') or selected_id} to {new_status}."
+                    )
                     st.rerun()
                 else:
                     st.error("状态流转不合法或候选人不存在")
@@ -3925,7 +4896,7 @@ def render_layer3():
                     },
                 )
                 if ok:
-                    st.success("运营字段已保存")
+                    st.session_state["l3_flash"] = "Campaign fields saved."
                     st.rerun()
                 else:
                     st.error("保存失败：候选人不存在或字段无效")

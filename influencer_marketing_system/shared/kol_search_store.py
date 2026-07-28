@@ -28,8 +28,24 @@ KOL_REFRESH_FIELDS = {
     "target_match_reasons",
     "target_unknown_fields",
     "targeting_summary",
+    "seed_creator_id",
+    "seed_profile_url",
+    "similarity_score",
+    "replacement_score",
+    "replacement_basis",
+    "similarity_confidence",
+    "similarity_dimensions",
+    "similarity_reasons",
+    "similarity_unknown_fields",
+    "similarity_run_id",
 }
 LINK_STATUSES = {"ok", "redirected", "not_found", "blocked_or_unknown", "missing"}
+REVIEW_STATUSES = {"pending", "needs_evidence", "approved", "rejected"}
+REVIEW_STATUS_ALIASES = {
+    "needs evidence": "needs_evidence",
+    "needs-review": "needs_evidence",
+    "needs review": "needs_evidence",
+}
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DATA_ROOT = _PROJECT_ROOT / "data"
@@ -87,9 +103,9 @@ def _as_list(value: Any) -> List[str]:
                 parsed = json.loads(stripped)
                 raw_values = parsed if isinstance(parsed, list) else [parsed]
             except json.JSONDecodeError:
-                raw_values = re.split(r"\s*[|,]\s*", stripped)
+                raw_values = re.split(r"\s*\|\s*", stripped)
         else:
-            raw_values = re.split(r"\s*[|,]\s*", stripped)
+            raw_values = re.split(r"\s*\|\s*", stripped)
     else:
         raw_values = [value]
 
@@ -125,13 +141,42 @@ def _unique_extend(left: Any, right: Any) -> List[str]:
     return merged
 
 
-def normalize_kol_record(record: Dict[str, Any]) -> Dict[str, Any]:
+def normalize_review_lifecycle(
+    record: Dict[str, Any],
+    *,
+    default_status: str = "",
+) -> Dict[str, Any]:
+    """Normalize legacy review flags into the four-state lifecycle."""
+    normalized = dict(record)
+    raw_status = str(normalized.get("review_status") or "").strip().lower()
+    status = REVIEW_STATUS_ALIASES.get(raw_status, raw_status)
+    if status not in REVIEW_STATUSES:
+        status = "pending" if _as_bool(normalized.get("needs_review")) else default_status
+    if status and status not in REVIEW_STATUSES:
+        raise ValueError(f"Unsupported discovery review status: {status}")
+
+    normalized["review_status"] = status
+    if status:
+        normalized["needs_review"] = status in {"pending", "needs_evidence"}
+    else:
+        normalized["needs_review"] = _as_bool(normalized.get("needs_review"))
+    normalized.setdefault("review_reason", "")
+    normalized.setdefault("reviewer", "")
+    normalized.setdefault("reviewed_at", "")
+    return normalized
+
+
+def normalize_kol_record(
+    record: Dict[str, Any],
+    *,
+    default_review_status: str = "",
+) -> Dict[str, Any]:
     """Normalize list and boolean fields while preserving unknown columns."""
     normalized = dict(record)
     for field in KOL_LIST_FIELDS:
         normalized[field] = _as_list(normalized.get(field))
     normalized["needs_review"] = _as_bool(normalized.get("needs_review"))
-    return normalized
+    return normalize_review_lifecycle(normalized, default_status=default_review_status)
 
 
 def attach_kol_source_metadata(
@@ -178,7 +223,7 @@ def merge_kol_record(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict
             continue
         if _is_empty(merged.get(key)) and not _is_empty(value):
             merged[key] = value
-    return merged
+    return normalize_review_lifecycle(merged)
 
 
 def merge_dedupe_kol_records(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -246,7 +291,9 @@ def write_kol_records(path: Path, records: Iterable[Dict[str, Any]]) -> Path:
         for row in rows:
             serializable.append(
                 {
-                    key: "|".join(value) if key in KOL_LIST_FIELDS and isinstance(value, list) else value
+                    key: json.dumps(value, ensure_ascii=False)
+                    if key in KOL_LIST_FIELDS and isinstance(value, list)
+                    else value
                     for key, value in row.items()
                 }
             )
@@ -270,25 +317,43 @@ class KOLSearchStore:
         self.discovery_path = discovery_path or self.root / "raw" / "discovery_candidates.json"
 
     def load_historical_library(self) -> List[Dict[str, Any]]:
-        return read_kol_records(self.historical_path)
+        return [
+            normalize_kol_record(row, default_review_status="approved")
+            for row in read_kol_records(self.historical_path)
+        ]
 
     def save_historical_library(self, records: Iterable[Dict[str, Any]]) -> Path:
-        return write_kol_records(self.historical_path, merge_dedupe_kol_records(records))
+        normalized = [
+            normalize_kol_record(row, default_review_status="approved") for row in records
+        ]
+        return write_kol_records(self.historical_path, merge_dedupe_kol_records(normalized))
 
     def upsert_historical_records(self, records: Iterable[Dict[str, Any]], **metadata: Any) -> List[Dict[str, Any]]:
-        incoming = attach_kol_source_metadata(records, **metadata)
+        incoming = [
+            normalize_kol_record(row, default_review_status="approved")
+            for row in attach_kol_source_metadata(records, **metadata)
+        ]
         merged = merge_dedupe_kol_records([*self.load_historical_library(), *incoming])
         self.save_historical_library(merged)
         return merged
 
     def load_discovery_candidates(self) -> List[Dict[str, Any]]:
-        return read_kol_records(self.discovery_path)
+        return [
+            normalize_kol_record(row, default_review_status="pending")
+            for row in read_kol_records(self.discovery_path)
+        ]
 
     def save_discovery_candidates(self, records: Iterable[Dict[str, Any]]) -> Path:
-        return write_kol_records(self.discovery_path, merge_dedupe_kol_records(records))
+        normalized = [
+            normalize_kol_record(row, default_review_status="pending") for row in records
+        ]
+        return write_kol_records(self.discovery_path, merge_dedupe_kol_records(normalized))
 
     def upsert_discovery_candidates(self, records: Iterable[Dict[str, Any]], **metadata: Any) -> List[Dict[str, Any]]:
-        incoming = attach_kol_source_metadata(records, **metadata)
+        incoming = [
+            normalize_kol_record(row, default_review_status="pending")
+            for row in attach_kol_source_metadata(records, **metadata)
+        ]
         merged = merge_dedupe_kol_records([*self.load_discovery_candidates(), *incoming])
         self.save_discovery_candidates(merged)
         return merged

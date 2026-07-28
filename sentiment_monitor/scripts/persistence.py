@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS trend_snapshots (
     positive_pct REAL,
     neutral_pct REAL,
     negative_pct REAL,
+    mixed_pct REAL,
     critical_count INTEGER,
     high_count INTEGER,
     medium_count INTEGER,
@@ -78,10 +79,11 @@ CREATE TABLE IF NOT EXISTS trend_snapshots (
 );
 """
 
-PROVENANCE_COLUMNS = {
+MIGRATION_COLUMNS = {
     "sources_json": "TEXT DEFAULT '[]'",
     "source_urls_json": "TEXT DEFAULT '[]'",
     "queries_json": "TEXT DEFAULT '[]'",
+    "mixed_pct": "REAL",
 }
 
 
@@ -109,10 +111,13 @@ def init_db(base_dir=None):
     conn = get_connection(db_path)
     try:
         conn.executescript(DB_SCHEMA)
-        existing_columns = {row["name"] for row in conn.execute("PRAGMA table_info(mentions)")}
-        for column, definition in PROVENANCE_COLUMNS.items():
+        mention_columns = {row["name"] for row in conn.execute("PRAGMA table_info(mentions)")}
+        trend_columns = {row["name"] for row in conn.execute("PRAGMA table_info(trend_snapshots)")}
+        for column, definition in MIGRATION_COLUMNS.items():
+            table = "trend_snapshots" if column == "mixed_pct" else "mentions"
+            existing_columns = trend_columns if table == "trend_snapshots" else mention_columns
             if column not in existing_columns:
-                conn.execute(f"ALTER TABLE mentions ADD COLUMN {column} {definition}")
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         conn.commit()
     finally:
         conn.close()
@@ -208,6 +213,18 @@ def upsert_mentions(mentions, run_id, base_dir=None):
             queries = _merged_values(existing_queries, provenance["queries"])
             first_seen = min(filter(None, [existing["first_seen_at"], values[20]]))
             last_seen = max(filter(None, [existing["last_seen_at"], values[21]]))
+            incoming_owner = values[18]
+            incoming_status = values[19]
+            action_owner = (
+                existing["action_owner"]
+                if incoming_owner in (None, "", "none") and existing["action_owner"] not in (None, "", "none")
+                else incoming_owner
+            )
+            action_status = (
+                existing["action_status"]
+                if incoming_status in (None, "", "new") and existing["action_status"] not in (None, "", "new")
+                else incoming_status
+            )
             # Preserve the stored hash when URL identity caused the match; it may be referenced externally.
             conn.execute("""
                 UPDATE mentions SET
@@ -220,7 +237,7 @@ def upsert_mentions(mentions, run_id, base_dir=None):
             """, (
                 values[0], values[2], values[3], provenance["source_url"] or existing["source_url"],
                 values[5], values[6], values[7], values[8], values[9], values[10], values[11], values[12],
-                values[13], values[14], values[15], values[16], values[17], values[18], values[19],
+                values[13], values[14], values[15], values[16], values[17], action_owner, action_status,
                 first_seen, last_seen, json.dumps(sources), json.dumps(source_urls), json.dumps(queries),
                 existing["id"],
             ))
@@ -274,13 +291,14 @@ def save_trend_snapshot(mentions, base_dir=None):
         total = len(mentions)
         conn.execute("""
             INSERT INTO trend_snapshots (
-                snapshot_date, total_mentions, positive_pct, neutral_pct, negative_pct,
+                snapshot_date, total_mentions, positive_pct, neutral_pct, negative_pct, mixed_pct,
                 critical_count, high_count, medium_count, top_topics_json, top_products_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             datetime.now().strftime("%Y-%m-%d"), total,
             round(sentiments["positive"] / total * 100), round(sentiments["neutral"] / total * 100),
-            round(sentiments["negative"] / total * 100), severities["critical"], severities["high"],
+            round(sentiments["negative"] / total * 100), round(sentiments["mixed"] / total * 100),
+            severities["critical"], severities["high"],
             severities["medium"], json.dumps(dict(sorted(topics.items(), key=lambda item: -item[1])[:5])),
             json.dumps(dict(sorted(products.items(), key=lambda item: -item[1])[:5])),
             datetime.now(timezone.utc).isoformat(),
@@ -296,7 +314,7 @@ def get_trend_data(days=30, base_dir=None):
     try:
         rows = conn.execute("""
             SELECT snapshot_date, total_mentions, positive_pct, neutral_pct,
-                   negative_pct, critical_count, high_count, medium_count
+                   negative_pct, mixed_pct, critical_count, high_count, medium_count
             FROM trend_snapshots ORDER BY snapshot_date DESC LIMIT ?
         """, (days,)).fetchall()
         return [dict(row) for row in rows]

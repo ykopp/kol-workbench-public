@@ -168,6 +168,7 @@ class DiscoveryEvidence:
     handle: str = ""
     profile_url: str = ""
     evidence_url: str = ""
+    evidence_text: str = ""
     title: str = ""
     market: str = ""
     source_file: str = ""
@@ -389,6 +390,7 @@ class SkillKOLDiscoverySource(BaseDataSource):
             handle=inferred_handle,
             profile_url=normalize_url(profile_url),
             evidence_url=normalize_url(evidence_url),
+            evidence_text=clean_text(text, 500),
             title=clean_text(title or text, 300),
             market=inferred_market,
             source_file=source_file,
@@ -455,6 +457,8 @@ class SkillKOLDiscoverySource(BaseDataSource):
         note_parts = [f"{len(rows)} evidence rows from KOL skill artifacts"]
         if best.title:
             note_parts.append(f"sample: {best.title}")
+        if best.evidence_text:
+            note_parts.append(f"public evidence: {best.evidence_text}")
         if not best.profile_url:
             note_parts.append("profile URL inferred or missing; verify manually")
 

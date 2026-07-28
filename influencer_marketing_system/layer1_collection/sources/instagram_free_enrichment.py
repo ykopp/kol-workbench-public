@@ -52,11 +52,13 @@ def parse_instagram_public_metadata(page_html: str) -> dict[str, Any]:
         return parse_compact_number(match.group(1)) if match else None
 
     name_match = re.search(r"videos from\s+(.+?)\s+\(@", description, flags=re.I)
+    handle_match = re.search(r"\(@([A-Za-z0-9._-]+)\)", description)
     return {
         "followers": count("Followers"),
         "following": count("Following"),
         "total_posts": count("Posts"),
         "display_name": name_match.group(1).strip() if name_match else "",
+        "handle": handle_match.group(1) if handle_match else "",
         "description": description,
     }
 
@@ -137,6 +139,13 @@ class InstagramFreeEnrichmentSource(BaseDataSource):
                         metadata = future.result()
                     except Exception as exc:
                         summary["errors"].append(f"@{profile.handle}: {str(exc)[:180]}")
+                        continue
+                    returned_handle = str(metadata.get("handle") or "").strip().lstrip("@")
+                    requested_handle = profile.handle.strip().lstrip("@")
+                    if returned_handle and returned_handle.casefold() != requested_handle.casefold():
+                        summary["errors"].append(
+                            f"@{profile.handle}: public metadata handle mismatch (@{returned_handle})"
+                        )
                         continue
                     if not any(metadata.get(key) is not None for key in ("followers", "total_posts")):
                         summary["errors"].append(f"@{profile.handle}: public metadata unavailable")
