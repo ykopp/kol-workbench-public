@@ -1,5 +1,7 @@
 import csv
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -763,6 +765,76 @@ def test_ddgs_results_require_platform_domain_in_url(tmp_path, monkeypatch):
             "snippet": "smart bike helmet creator",
         }
     ]
+
+
+def test_live_web_search_stops_between_queries_when_time_budget_is_exhausted(tmp_path):
+    html = """
+    <div class="result">
+      <a class="result__a" href="https://www.instagram.com/boundedcreator/">Bounded creator</a>
+      <a class="result__snippet">Independent urban cycling creator and helmet reviewer.</a>
+    </div>
+    """
+    calls = []
+
+    def slow_fetch(query):
+        calls.append(query)
+        time.sleep(0.12)
+        return html
+
+    source = LiveWebKOLDiscoverySource(
+        fetcher=slow_fetch,
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path / "KOL_PR"),
+    )
+    profiles = source.discover_profiles(
+        platform="instagram",
+        market="Global",
+        queries=["urban cycling", "helmet review", "bike safety"],
+        max_results=10,
+        time_budget_sec=0.1,
+    )
+
+    assert len(calls) == 1
+    assert len(profiles) == 1
+    assert source.last_budget_exhausted is True
+    assert source.last_query_diagnostics[-1]["status"] == "error"
+    assert "time budget exceeded" in source.last_query_diagnostics[-1]["error"].lower()
+
+
+def test_live_web_search_can_run_two_bounded_queries_in_parallel(tmp_path):
+    barrier = threading.Barrier(2, timeout=1)
+    calls = []
+
+    def synchronized_fetch(query):
+        calls.append(query)
+        barrier.wait()
+        handle = "firstcreator" if "first" in query else "secondcreator"
+        return f"""
+        <div class="result">
+          <a class="result__a" href="https://www.instagram.com/{handle}/">{handle}</a>
+          <a class="result__snippet">Independent urban cycling creator.</a>
+        </div>
+        """
+
+    source = LiveWebKOLDiscoverySource(
+        fetcher=synchronized_fetch,
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path / "KOL_PR"),
+        use_ddgs=False,
+    )
+    progress_events = []
+    profiles = source.discover_profiles(
+        platform="instagram",
+        market="Global",
+        queries=["first urban cycling", "second urban cycling"],
+        max_results=10,
+        time_budget_sec=5,
+        parallel_queries=2,
+        progress_callback=progress_events.append,
+    )
+
+    assert set(calls) == {"first urban cycling", "second urban cycling"}
+    assert {profile.handle for profile in profiles} == {"firstcreator", "secondcreator"}
+    assert [row["index"] for row in source.last_query_diagnostics] == [1, 2]
+    assert [event["index"] for event in progress_events] == [1, 2]
 
 
 def test_tiktok_direct_search_routes_through_public_web(monkeypatch):

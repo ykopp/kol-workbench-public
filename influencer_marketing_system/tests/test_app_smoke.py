@@ -2,6 +2,7 @@ import subprocess
 from pathlib import Path
 
 import influencer_marketing_system.app as app
+from influencer_marketing_system.scripts import team_quickstart
 from influencer_marketing_system.shared.models import ContentMetric
 from streamlit.testing.v1 import AppTest
 
@@ -45,6 +46,43 @@ def test_app_imports_and_exposes_core_loaders():
     assert callable(app.load_last30days_diagnostics)
     assert callable(app.last30days_status_cards)
     assert callable(app.render_last30days_status_panel)
+
+
+def test_execute_team_quick_search_forwards_budget_and_progress(tmp_path, monkeypatch):
+    captured = {}
+    progress_callback = lambda event: None
+
+    class Result:
+        def to_dict(self):
+            return {"rows": [], "run_id": "test-run"}
+
+    def fake_run_team_quick_search(**kwargs):
+        captured.update(kwargs)
+        return Result()
+
+    monkeypatch.setattr(team_quickstart, "run_team_quick_search", fake_run_team_quick_search)
+    monkeypatch.setattr(app, "_DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(app, "_REPORTS_DIR", tmp_path / "reports")
+
+    result = app.execute_team_quick_search(
+        platform="instagram",
+        market="Global",
+        topic="urban cycling",
+        max_queries=4,
+        search_time_budget_sec=33,
+        progress_callback=progress_callback,
+    )
+
+    assert result["run_id"] == "test-run"
+    assert captured["search_time_budget_sec"] == 33
+    assert captured["progress_callback"] is progress_callback
+
+
+def test_search_run_ui_state_distinguishes_no_candidates_from_failure():
+    state = app.search_run_ui_state({"status": "success", "candidate_count": 0})
+
+    assert state["label"] == "Search complete: no candidates"
+    assert state["expanded"] is True
 
 
 def test_run_pipeline_passes_filters_and_instagram_budget_to_l1_cli(monkeypatch):

@@ -15,9 +15,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-import sys
-from pathlib import Path
-
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
@@ -41,12 +38,20 @@ class YouTubeDataSource(BaseDataSource):
 
     platform_key = "youtube"
 
-    def __init__(self, config_path: str = "", cache_ttl_hours: float = 24.0):
+    def __init__(
+        self,
+        config_path: str = "",
+        cache_ttl_hours: float = 24.0,
+        search_timeout_sec: float = 12.0,
+        channel_metadata_timeout_sec: float = 8.0,
+    ):
         super().__init__()
         if config_path:
             self.brands = self.load_brands(config_path)
         self.cache = CacheStore(ttl_hours=cache_ttl_hours)
         self._public_channel_metadata_cache: Dict[str, Dict[str, Any]] = {}
+        self.search_timeout_sec = max(1.0, float(search_timeout_sec))
+        self.channel_metadata_timeout_sec = max(1.0, float(channel_metadata_timeout_sec))
 
     def search(
         self,
@@ -54,12 +59,15 @@ class YouTubeDataSource(BaseDataSource):
         max_results: int = 20,
     ) -> List[Dict[str, Any]]:
         """Search YouTube using yt-dlp flat playlist mode."""
-        return _yt_search(query, limit=max_results)
+        return _yt_search(query, limit=max_results, timeout_sec=self.search_timeout_sec)
 
     def fetch_public_channel_metadata(self, profile_url: str) -> Dict[str, Any]:
         """Fetch public channel description and follower count without an API key."""
         if profile_url not in self._public_channel_metadata_cache:
-            self._public_channel_metadata_cache[profile_url] = _yt_channel_metadata(profile_url)
+            self._public_channel_metadata_cache[profile_url] = _yt_channel_metadata(
+                profile_url,
+                timeout_sec=self.channel_metadata_timeout_sec,
+            )
         return dict(self._public_channel_metadata_cache[profile_url])
 
     def fetch_profile(self, profile_url: str) -> CreatorProfile:
@@ -154,7 +162,11 @@ class YouTubeDataSource(BaseDataSource):
 
 # ---- Private helpers ----
 
-def _yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
+def _yt_search(
+    query: str,
+    limit: int = 20,
+    timeout_sec: float = 12.0,
+) -> List[Dict[str, Any]]:
     """Run yt-dlp flat search."""
     cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -167,8 +179,11 @@ def _yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=60,
+            timeout=max(1.0, float(timeout_sec)),
         )
+        if proc.returncode != 0 and not proc.stdout.strip():
+            detail = (proc.stderr or "yt-dlp search failed").strip().splitlines()[-1]
+            raise RuntimeError(detail[:240])
         results = []
         for line in proc.stdout.splitlines():
             try:
@@ -191,11 +206,18 @@ def _yt_search(query: str, limit: int = 20) -> List[Dict[str, Any]]:
                 "platform": "youtube",
             })
         return results[:limit]
-    except Exception:
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"YouTube search timed out after {max(1.0, float(timeout_sec)):.0f} seconds"
+        ) from exc
+    except (OSError, ValueError):
         return []
 
 
-def _yt_channel_metadata(profile_url: str) -> Dict[str, Any]:
+def _yt_channel_metadata(
+    profile_url: str,
+    timeout_sec: float = 8.0,
+) -> Dict[str, Any]:
     """Return metadata-only public channel evidence via yt-dlp."""
     if not profile_url:
         return {}
@@ -214,7 +236,7 @@ def _yt_channel_metadata(profile_url: str) -> Dict[str, Any]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=30,
+            timeout=max(1.0, float(timeout_sec)),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return {}

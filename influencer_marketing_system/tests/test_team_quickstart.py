@@ -1,7 +1,10 @@
 import csv
 import json
 import subprocess
+import time
 from pathlib import Path
+
+import pytest
 
 from influencer_marketing_system.scripts.team_quickstart import (
     build_team_search_queries,
@@ -16,6 +19,7 @@ from influencer_marketing_system.layer1_collection.sources.live_web_kol_discover
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 from influencer_marketing_system.layer1_collection.sources import youtube_source
 from influencer_marketing_system.shared.models import CreatorProfile
+from influencer_marketing_system.shared.search_run_store import SearchRunStore
 
 
 def test_youtube_adapter_returns_video_and_channel_metadata(monkeypatch):
@@ -54,6 +58,21 @@ def test_youtube_adapter_returns_video_and_channel_metadata(monkeypatch):
     assert results[0]["views"] == 15000
     assert metadata["followers"] == 23000
     assert metadata["description"].startswith("Independent cycling creator")
+
+
+def test_youtube_adapter_surfaces_bounded_search_timeout(monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(youtube_source.subprocess, "run", fake_run)
+
+    with pytest.raises(TimeoutError, match="timed out after 3 seconds"):
+        youtube_source._yt_search("bike helmet review", limit=1, timeout_sec=3)
+
+    assert captured["timeout"] == 3
 
 
 def test_team_query_builder_uses_only_requested_topics_and_budget():
@@ -446,3 +465,138 @@ def test_live_youtube_branch_uses_free_search_adapter(tmp_path, monkeypatch):
     assert result.rows[0]["evidence_url"].endswith("watch?v=public-result")
     diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
     assert diagnostics["diagnostics"]["query_diagnostics"][0]["status"] == "ok"
+
+
+def test_live_search_time_budget_returns_partial_results_and_stops_queries(
+    tmp_path,
+    monkeypatch,
+):
+    calls = []
+    progress_events = []
+
+    def slow_search(self, query, max_results):
+        calls.append(query)
+        time.sleep(0.12)
+        return [
+            {
+                "title": "Urban cycling helmet review",
+                "url": "https://www.youtube.com/watch?v=bounded-result",
+                "creator": "Bounded Bike Lab",
+                "creator_url": "https://www.youtube.com/@boundedbikelab",
+                "query": query,
+            }
+        ]
+
+    monkeypatch.setattr(YouTubeDataSource, "search", slow_search)
+    monkeypatch.setattr(
+        YouTubeDataSource,
+        "fetch_public_channel_metadata",
+        lambda self, profile_url: {"creator_url": profile_url},
+    )
+    data_root = tmp_path / "data"
+    result = run_team_quick_search(
+        platform="youtube",
+        market="Global",
+        topic="urban cycling",
+        max_results=5,
+        max_queries=3,
+        data_root=data_root,
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+        search_time_budget_sec=0.1,
+        progress_callback=progress_events.append,
+    )
+
+    record = SearchRunStore(data_root).get_run(result.run_id)
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+
+    assert len(calls) == 1
+    assert len(result.rows) == 1
+    assert progress_events[0]["index"] == 1
+    assert record["status"] == "partial"
+    assert record["source_diagnostics"]["time_budget_exhausted"] is True
+    assert diagnostics["diagnostics"]["time_budget_exhausted"] is True
+    assert any("time limit" in warning for warning in result.warnings)
+
+
+def test_empty_or_failed_live_search_is_not_cached(tmp_path, monkeypatch):
+    def no_results(self, **kwargs):
+        self.last_evidence_links = {}
+        self.last_excluded_profiles = []
+        self.last_query_diagnostics = [
+            {
+                "index": 1,
+                "query": kwargs["queries"][0],
+                "status": "error",
+                "error": "network unavailable",
+            }
+        ]
+        return []
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", no_results)
+    data_root = tmp_path / "data"
+    result = run_team_quick_search(
+        platform="tiktok",
+        market="Global",
+        topic="urban cycling",
+        max_results=5,
+        max_queries=2,
+        data_root=data_root,
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+    )
+
+    cache_dir = data_root / "raw" / "quick_search_cache"
+    assert result.rows == []
+    assert not list(cache_dir.glob("*.json")) if cache_dir.exists() else True
+
+
+def test_successful_live_search_is_cached_and_reused(tmp_path, monkeypatch):
+    calls = 0
+
+    def one_result(self, **kwargs):
+        nonlocal calls
+        calls += 1
+        profile = CreatorProfile(
+            creator_id="tiktok_cachedcreator",
+            name="Cached Creator",
+            handle="cachedcreator",
+            platform="tiktok",
+            profile_url="https://www.tiktok.com/@cachedcreator",
+            market="Global",
+            confidence=0.7,
+        )
+        self.last_evidence_links = {
+            profile.creator_id: ["https://www.tiktok.com/@cachedcreator/video/123"]
+        }
+        self.last_excluded_profiles = []
+        self.last_query_diagnostics = [
+            {
+                "index": 1,
+                "query": kwargs["queries"][0],
+                "status": "ok",
+                "search_result_count": 1,
+            }
+        ]
+        return [profile]
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", one_result)
+    data_root = tmp_path / "data"
+    common = {
+        "platform": "tiktok",
+        "market": "Global",
+        "topic": "urban cycling",
+        "max_results": 5,
+        "max_queries": 2,
+        "data_root": data_root,
+        "output_dir": tmp_path / "exports",
+        "persist_candidates": False,
+    }
+    first = run_team_quick_search(**common)
+    second = run_team_quick_search(**common)
+
+    assert calls == 1
+    assert len(first.rows) == 1
+    assert second.from_cache is True
+    assert second.rows[0]["handle"] == "cachedcreator"

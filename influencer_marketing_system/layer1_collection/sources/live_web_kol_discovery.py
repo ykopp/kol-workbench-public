@@ -10,9 +10,11 @@ from __future__ import annotations
 import html
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
@@ -177,6 +179,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         timeout_sec: int = 12,
         use_ddgs: Optional[bool] = None,
     ):
+        self._custom_fetcher = fetcher
         self.fetcher = fetcher or self._fetch_search_html
         self.evidence_parser = evidence_parser or SkillKOLDiscoverySource()
         self.timeout_sec = timeout_sec
@@ -184,6 +187,8 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.last_query_diagnostics: list[dict[str, Any]] = []
         self.last_evidence_links: dict[str, list[str]] = {}
         self.last_excluded_profiles: list[CreatorProfile] = []
+        self.last_budget_exhausted = False
+        self._query_timeout_sec = float(timeout_sec)
 
     def search(
         self,
@@ -217,6 +222,9 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         queries: Optional[list[str]] = None,
         max_results: int = 40,
         relevance_terms: Optional[list[str]] = None,
+        time_budget_sec: float | None = None,
+        progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        parallel_queries: int = 1,
     ) -> list[CreatorProfile]:
         platform = platform.lower()
         if platform not in SUPPORTED_PUBLIC_WEB_PLATFORMS:
@@ -228,8 +236,113 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.last_query_diagnostics = []
         self.last_evidence_links = {}
         self.last_excluded_profiles = []
+        self.last_budget_exhausted = False
+        started_at = time.monotonic()
+        deadline = (
+            started_at + max(0.1, float(time_budget_sec))
+            if time_budget_sec is not None
+            else None
+        )
+        query_list = list(queries)
+        parallel_queries = max(1, min(int(parallel_queries), 2, len(query_list) or 1))
+        search_outcomes: dict[int, tuple[list[dict[str, str]], str]] = {}
 
-        for index, query in enumerate(queries, start=1):
+        def search_one(index: int, query: str) -> tuple[int, list[dict[str, str]], str]:
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                return index, [], (
+                    f"Search time budget exceeded after "
+                    f"{max(0.1, float(time_budget_sec or 0)):.0f} seconds"
+                )
+            query_timeout = (
+                max(1.0, min(float(self.timeout_sec), remaining))
+                if remaining is not None
+                else float(self.timeout_sec)
+            )
+            if parallel_queries > 1:
+                worker = LiveWebKOLDiscoverySource(
+                    fetcher=self._custom_fetcher,
+                    evidence_parser=self.evidence_parser,
+                    timeout_sec=query_timeout,
+                    use_ddgs=self.use_ddgs,
+                )
+            else:
+                worker = self
+                worker._query_timeout_sec = query_timeout
+            results = (
+                worker._search_with_ddgs(query, platform=platform, max_results=10)
+                if worker.use_ddgs
+                else []
+            )
+            if results:
+                return index, results, ""
+            try:
+                search_html = worker.fetcher(query)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                print(f"[L1]   Live web search failed for {query!r}: {exc}", file=sys.stderr)
+                return index, [], str(exc)[:180]
+            return index, worker._parse_search_html(search_html, platform=platform), ""
+
+        if parallel_queries > 1:
+            executor = ThreadPoolExecutor(max_workers=parallel_queries)
+            futures = {
+                executor.submit(search_one, index, query): index
+                for index, query in enumerate(query_list, start=1)
+            }
+            try:
+                timeout = (
+                    max(0.1, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                completed_queries = 0
+                discovered_results = 0
+                for future in as_completed(futures, timeout=timeout):
+                    index, results, error = future.result()
+                    search_outcomes[index] = (results, error)
+                    completed_queries += 1
+                    discovered_results += len(results)
+                    self._notify_progress(
+                        progress_callback,
+                        index=completed_queries,
+                        total=len(query_list),
+                        query_index=index,
+                        status="error" if error else "ok",
+                        candidate_count=discovered_results,
+                    )
+            except FuturesTimeoutError:
+                self.last_budget_exhausted = True
+            finally:
+                for future in futures:
+                    if not future.done():
+                        future.cancel()
+                executor.shutdown(wait=not self.last_budget_exhausted, cancel_futures=True)
+        else:
+            for index, query in enumerate(query_list, start=1):
+                _, results, error = search_one(index, query)
+                search_outcomes[index] = (results, error)
+                if error.startswith("Search time budget exceeded"):
+                    self.last_budget_exhausted = True
+                    break
+
+        for index, query in enumerate(query_list, start=1):
+            if index not in search_outcomes:
+                self.last_budget_exhausted = True
+                self.last_query_diagnostics.append(
+                    {
+                        "index": index,
+                        "query": query,
+                        "search_result_count": 0,
+                        "candidate_key_count": 0,
+                        "status": "error",
+                        "error": (
+                            f"Search time budget exceeded after "
+                            f"{max(0.1, float(time_budget_sec or 0)):.0f} seconds"
+                        ),
+                    }
+                )
+                break
+            results, search_error = search_outcomes[index]
             query_diag: dict[str, Any] = {
                 "index": index,
                 "query": query,
@@ -238,17 +351,19 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 "status": "ok",
             }
             query_keys: set[str] = set()
-            results = self._search_with_ddgs(query, platform=platform, max_results=10) if self.use_ddgs else []
-            if not results:
-                try:
-                    search_html = self.fetcher(query)
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    print(f"[L1]   Live web search failed for {query!r}: {exc}", file=sys.stderr)
-                    query_diag["status"] = "error"
-                    query_diag["error"] = str(exc)[:180]
-                    self.last_query_diagnostics.append(query_diag)
-                    continue
-                results = self._parse_search_html(search_html, platform=platform)
+            if search_error:
+                query_diag["status"] = "error"
+                query_diag["error"] = search_error
+                self.last_query_diagnostics.append(query_diag)
+                if parallel_queries == 1:
+                    self._notify_progress(
+                        progress_callback,
+                        index=index,
+                        total=len(query_list),
+                        status="error",
+                        candidate_count=len(evidence_by_key),
+                    )
+                continue
             query_diag["search_result_count"] = len(results)
             for result in results:
                 if not is_requested_platform_url(result.get("url", ""), platform):
@@ -276,6 +391,14 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 evidence_by_key.setdefault(key, []).append(evidence)
             query_keys_by_index[index] = query_keys
             self.last_query_diagnostics.append(query_diag)
+            if parallel_queries == 1:
+                self._notify_progress(
+                    progress_callback,
+                    index=index,
+                    total=len(query_list),
+                    status=str(query_diag["status"]),
+                    candidate_count=len(evidence_by_key),
+                )
 
         profiles: list[CreatorProfile] = []
         viable_keys: set[str] = set()
@@ -303,6 +426,18 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             keys = query_keys_by_index.get(row["index"], set())
             row["candidate_key_count"] = len(keys.intersection(viable_keys))
         return profiles[:max_results]
+
+    @staticmethod
+    def _notify_progress(
+        callback: Optional[Callable[[dict[str, Any]], None]],
+        **payload: Any,
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            callback(payload)
+        except Exception:
+            return
 
     def discover_profiles_from_results(
         self,
@@ -391,7 +526,11 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         if platform.lower() not in SUPPORTED_PUBLIC_WEB_PLATFORMS:
             return []
         try:
-            with DDGS() as ddgs:
+            try:
+                ddgs_context = DDGS(timeout=max(1, int(self._query_timeout_sec)))
+            except TypeError:
+                ddgs_context = DDGS()
+            with ddgs_context as ddgs:
                 for result in ddgs.text(query, max_results=max_results):
                     url = result.get("href") or result.get("url") or ""
                     title = result.get("title") or ""
@@ -415,7 +554,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 )
             },
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=self._query_timeout_sec) as resp:
             return resp.read().decode("utf-8", errors="ignore")
 
     def _fetch_bing_html(self, query: str) -> str:
@@ -430,7 +569,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=self._query_timeout_sec) as resp:
             return resp.read().decode("utf-8", errors="ignore")
 
     def _fetch_search_html(self, query: str) -> str:

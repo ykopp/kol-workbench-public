@@ -1728,6 +1728,8 @@ def execute_team_quick_search(
     max_queries: int = 6,
     simulate: bool = False,
     targeting: dict | None = None,
+    search_time_budget_sec: float = 45.0,
+    progress_callback=None,
 ) -> dict:
     """Run the bounded free-search workflow used by the team-facing page."""
     from influencer_marketing_system.scripts.team_quickstart import run_team_quick_search
@@ -1743,6 +1745,8 @@ def execute_team_quick_search(
         simulate=simulate,
         persist_candidates=not simulate,
         targeting=targeting,
+        search_time_budget_sec=search_time_budget_sec,
+        progress_callback=progress_callback,
     ).to_dict()
 
 
@@ -1750,7 +1754,9 @@ def load_recent_search_runs(limit: int = 10) -> list[dict]:
     """Load the privacy-safe journal for manually triggered discovery runs."""
     from influencer_marketing_system.shared.search_run_store import SearchRunStore
 
-    return SearchRunStore(_DATA_DIR).recent_runs(limit=limit)
+    store = SearchRunStore(_DATA_DIR)
+    store.expire_stale_runs(max_age_seconds=180)
+    return store.recent_runs(limit=limit)
 
 
 def load_search_run(run_id: str) -> dict | None:
@@ -1777,6 +1783,17 @@ def search_run_ui_state(run_record: dict | None) -> dict[str, object]:
             "label": "Search partially complete",
             "state": "complete",
             "progress_text": "Partial shortlist and diagnostics ready",
+            "expanded": True,
+        }
+    if (
+        run_state == "success"
+        and "candidate_count" in (run_record or {})
+        and int((run_record or {}).get("candidate_count") or 0) == 0
+    ):
+        return {
+            "label": "Search complete: no candidates",
+            "state": "complete",
+            "progress_text": "No matching public creator evidence found",
             "expanded": True,
         }
     return {
@@ -2829,7 +2846,8 @@ def render_find_kols():
             )
             max_results = st.select_slider("Shortlist size", options=[10, 20, 30, 50], value=20)
         with st.expander("Search depth", expanded=False):
-            max_queries = st.select_slider("Public search queries", options=[4, 6, 8, 10, 12], value=6)
+            max_queries = st.select_slider("Public search queries", options=[2, 4, 6, 8, 10, 12], value=4)
+            st.caption("Live search returns available partial results after a 45-second time limit.")
         with st.expander("Target profile", expanded=False):
             t1, t2, t3 = st.columns(3)
             with t1:
@@ -2887,6 +2905,17 @@ def render_find_kols():
         status = st.status(action_label, expanded=True)
         progress = st.progress(10, text="Preparing search criteria")
         status.write(f"Platform: {platform_label} | Market: {market} | Query budget: {max_queries}")
+
+        def update_search_progress(event: dict) -> None:
+            completed = max(0, int(event.get("index") or 0))
+            total = max(1, int(event.get("total") or max_queries))
+            candidate_count = max(0, int(event.get("candidate_count") or 0))
+            percent = min(88, 30 + round(58 * completed / total))
+            progress.progress(
+                percent,
+                text=f"Search query {completed}/{total} · {candidate_count} public results processed",
+            )
+
         try:
             progress.progress(30, text="Running bounded discovery and identity checks")
             result = execute_team_quick_search(
@@ -2896,6 +2925,8 @@ def render_find_kols():
                 max_results=int(max_results),
                 max_queries=int(max_queries),
                 simulate=run_demo,
+                search_time_budget_sec=45.0,
+                progress_callback=update_search_progress,
                 targeting={
                     "creator_types": [value.lower() for value in creator_types],
                     "creator_age_band": "" if creator_age == "Any" else creator_age,
