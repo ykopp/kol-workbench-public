@@ -89,7 +89,7 @@ def test_deduplicate_normalizes_url_and_preserves_provenance():
     assert len(merged) == 1
     record = merged[0]
     assert record["source_url"] == "https://example.com/path"
-    assert record["sources"] == ["web", "reddit"]
+    assert record["sources"] == ["reddit", "web"]
     assert record["queries"] == ["first query", "second query"]
     assert record["first_seen_at"] == "2026-01-01T09:00:00+00:00"
     assert record["last_seen_at"] == "2026-01-02T09:00:00+00:00"
@@ -143,3 +143,70 @@ def test_persistence_uses_explicit_base_dir_and_merges_url_provenance(tmp_path):
     assert json.loads(row[2]) == ["first", "second"]
     assert row[3] == "2026-01-01T09:00:00+00:00"
     assert row[4] == "2026-01-02T09:00:00+00:00"
+
+
+def test_deduplicate_is_order_independent_and_keeps_strongest_evidence():
+    low = mention(
+        source="web", platform="search", query="web query", content_hash="web-hash",
+        source_url="https://example.com/shared", confidence="low", brand_scope="category",
+        score=0, num_comments=0, action_owner="none", action_status="new",
+    )
+    high = mention(
+        source="reddit", platform="r/cycling", query="reddit query", content_hash="reddit-hash",
+        source_url="https://example.com/shared?utm_source=reddit", confidence="high", brand_scope="lumos",
+        score=500, num_comments=80, action_owner="alice", action_status="in_review",
+    )
+
+    forward = deduplicate([low, high])
+    reverse = deduplicate([high, low])
+
+    assert forward == reverse
+    assert forward[0]["source"] == "reddit"
+    assert forward[0]["score"] == 500
+    assert forward[0]["num_comments"] == 80
+    assert forward[0]["confidence"] == "high"
+    assert forward[0]["brand_scope"] == "lumos"
+    assert forward[0]["action_owner"] == "alice"
+    assert forward[0]["action_status"] == "in_review"
+
+
+def test_malformed_url_normalization_does_not_abort_deduplication():
+    malformed = mention(source_url="https://example.com:bad/path", content_hash="bad-port")
+    assert deduplicate([malformed])[0]["source_url"] == "https://example.com:bad/path"
+
+
+def test_repeated_collection_preserves_human_action_state(tmp_path):
+    first = mention(
+        content_hash="workflow", source_url="https://example.com/workflow",
+        action_owner="alice", action_status="in_review",
+    )
+    repeated = mention(
+        content_hash="workflow", source_url="https://example.com/workflow",
+        captured_at="2026-01-15T14:00:00+00:00", action_owner="none", action_status="new",
+    )
+
+    upsert_mentions([first], "run-1", tmp_path)
+    upsert_mentions([repeated], "run-2", tmp_path)
+
+    with sqlite3.connect(get_db_path(tmp_path)) as conn:
+        owner, status = conn.execute(
+            "SELECT action_owner, action_status FROM mentions WHERE content_hash = 'workflow'"
+        ).fetchone()
+    assert (owner, status) == ("alice", "in_review")
+
+
+def test_mixed_sentiment_is_visible_in_report_and_trend(tmp_path):
+    write_raw(tmp_path, [mention(
+        content_hash="mixed", title="Lumos is great but broken",
+        content_excerpt="Lumos is great but broken.", score=100,
+    )])
+    now = datetime.fromisoformat("2026-01-15T12:00:00+00:00")
+
+    report = generate_report(tmp_path, now=now, run_id="mixed-run")
+    scored = load_recent_data(tmp_path, now=now)
+    save_trend_snapshot(scored, tmp_path)
+
+    assert report["mixed_pct"] == 100
+    assert "混合 100%" in Path(report["path"]).read_text(encoding="utf-8")
+    with sqlite3.connect(get_db_path(tmp_path)) as conn:
+        assert conn.execute("SELECT mixed_pct FROM trend_snapshots").fetchone()[0] == 100

@@ -10,8 +10,10 @@ def test_prepare_candidate_export_rows_keeps_operations_fields_and_formats_links
     rows = prepare_candidate_export_rows(
         [
             {
+                "creator_id": "creator_1",
                 "priority": "P1",
                 "name": "Creator One",
+                "handle": "creatorone",
                 "platform": "youtube",
                 "profile_url": "https://www.youtube.com/@creatorone",
                 "cooperation_score": 72.345,
@@ -24,6 +26,7 @@ def test_prepare_candidate_export_rows_keeps_operations_fields_and_formats_links
                     "competitor_audience": 48.4,
                 },
                 "campaign_objective": "review_authority",
+                "campaign_name": "North America Reviews",
                 "suggested_product": "Ultra",
                 "suggested_collab_type": "paid_review",
                 "budget_range_usd": "$500-$800",
@@ -38,6 +41,8 @@ def test_prepare_candidate_export_rows_keeps_operations_fields_and_formats_links
 
     assert list(rows[0].keys()) == CANDIDATE_EXPORT_FIELDS
     assert rows[0]["evidence_links"] == "https://youtu.be/a | https://youtu.be/b"
+    assert rows[0]["creator_id"] == "creator_1"
+    assert rows[0]["campaign_name"] == "North America Reviews"
     assert rows[0]["cooperation_score"] == 72.34
     assert rows[0]["scoring_confidence"] == 0.68
     assert rows[0]["awareness_score"] == 61.24
@@ -70,3 +75,19 @@ def test_candidate_pool_csv_is_readable_with_declared_fields():
     assert row["competitor_audience_score"] == "50"
     assert row["evidence_links"] == "https://example.com/profile"
     assert row["data_quality_notes"] == "needs_manual_review"
+
+
+def test_candidate_pool_csv_escapes_spreadsheet_formulas():
+    csv_text = candidate_pool_csv(
+        [
+            {
+                "creator_id": "creator_formula",
+                "name": '=HYPERLINK("https://example.invalid","click")',
+                "notes": "+SUM(1,1)",
+            }
+        ]
+    )
+
+    row = next(csv.DictReader(io.StringIO(csv_text)))
+    assert row["name"].startswith("'=HYPERLINK")
+    assert row["notes"] == "'+SUM(1,1)"

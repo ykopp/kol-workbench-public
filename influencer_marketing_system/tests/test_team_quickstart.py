@@ -163,6 +163,44 @@ def test_imported_public_results_persist_creator_and_evidence(tmp_path):
     assert "https://www.tiktok.com/@canadawinterrider/video/1234567890" in saved
 
 
+def test_shortlist_artifact_names_are_unique_within_same_second(tmp_path):
+    common = {
+        "platform": "tiktok",
+        "market": "Global",
+        "topic": "helmet review",
+        "max_results": 1,
+        "data_root": tmp_path / "data",
+        "output_dir": tmp_path / "exports",
+        "persist_candidates": False,
+    }
+    first = run_team_quick_search(
+        search_results=[
+            {
+                "title": "@firstcreator helmet review",
+                "snippet": "Independent creator helmet review",
+                "url": "https://www.tiktok.com/@firstcreator/video/1",
+            }
+        ],
+        **common,
+    )
+    second = run_team_quick_search(
+        search_results=[
+            {
+                "title": "@secondcreator helmet review",
+                "snippet": "Independent creator helmet review",
+                "url": "https://www.tiktok.com/@secondcreator/video/2",
+            }
+        ],
+        **common,
+    )
+
+    assert first.csv_path != second.csv_path
+    assert first.tsv_path != second.tsv_path
+    assert first.diagnostics_path != second.diagnostics_path
+    with Path(first.csv_path).open("r", encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.DictReader(stream))[0]["handle"] == "firstcreator"
+
+
 def test_tiktok_video_author_overrides_mismatched_search_snippet_handle(tmp_path):
     result = run_team_quick_search(
         platform="tiktok",

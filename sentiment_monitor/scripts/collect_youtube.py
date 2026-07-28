@@ -48,6 +48,7 @@ DEFAULT_DAYS = 8
 DEFAULT_QUOTA_BUDGET = 9000
 
 _LAST_COLLECTION_STATUS = {}
+_COLLECTION_ERRORS = []
 
 
 # ── Connectivity ────────────────────────────────────────────
@@ -74,11 +75,14 @@ def search_videos(api_key, query, max_results=10, published_after=None, timeout=
     try:
         resp = requests.get(url, params={**params, "key": api_key}, timeout=timeout)
         if resp.status_code == 403:
-            print("  [ERROR] YouTube API quota exceeded or key invalid", file=sys.stderr)
+            error = "YouTube API quota exceeded or key invalid"
+            _COLLECTION_ERRORS.append(error)
+            print(f"  [ERROR] {error}", file=sys.stderr)
             return []
         resp.raise_for_status()
         return resp.json().get("items", [])
     except requests.exceptions.Timeout:
+        _COLLECTION_ERRORS.append(f"YouTube search timed out: {query}")
         print(f"  [TIMEOUT] YouTube search '{query}'", file=sys.stderr)
         return []
     except requests.exceptions.HTTPError as e:
@@ -87,10 +91,14 @@ def search_videos(api_key, query, max_results=10, published_after=None, timeout=
             reason = e.response.json().get("error", {}).get("message", "")
         except Exception:
             reason = str(e)
-        print(f"  [ERROR] YouTube search '{query}': {reason[:160]}", file=sys.stderr)
+        error = f"YouTube search '{query}': {reason[:160]}"
+        _COLLECTION_ERRORS.append(error)
+        print(f"  [ERROR] {error}", file=sys.stderr)
         return []
     except Exception as e:
-        print(f"  [ERROR] YouTube search '{query}': {type(e).__name__}: {str(e)[:160]}", file=sys.stderr)
+        error = f"YouTube search '{query}': {type(e).__name__}: {str(e)[:160]}"
+        _COLLECTION_ERRORS.append(error)
+        print(f"  [ERROR] {error}", file=sys.stderr)
         return []
 
 
@@ -102,7 +110,8 @@ def get_video_stats(api_key, video_id, timeout=10):
         resp.raise_for_status()
         items = resp.json().get("items", [])
         return items[0].get("statistics", {}) if items else {}
-    except Exception:
+    except Exception as exc:
+        _COLLECTION_ERRORS.append(f"YouTube statistics failed for {video_id}: {str(exc)[:160]}")
         return {}
 
 
@@ -113,7 +122,8 @@ def get_video_comments(api_key, video_id, max_results=20, timeout=10):
         resp = requests.get(url, params={**params, "key": api_key}, timeout=timeout)
         resp.raise_for_status()
         return resp.json().get("items", [])
-    except Exception:
+    except Exception as exc:
+        _COLLECTION_ERRORS.append(f"YouTube comments failed for {video_id}: {str(exc)[:160]}")
         return []
 
 
@@ -174,6 +184,8 @@ def extract_mention(item, query_used, run_id, base_dir=None):
     if description:
         content += "\n" + description
 
+    channel_id = str(snippet.get("channelId", "") or "").strip()
+    channel_title = str(snippet.get("channelTitle", "") or "").strip()
     return {
         "run_id": run_id,
         "source": "youtube",
@@ -184,7 +196,10 @@ def extract_mention(item, query_used, run_id, base_dir=None):
         "content_excerpt": description[:300],
         "published_at": snippet.get("publishedAt", ""),
         "captured_at": now_iso(),
-        "author_hash": compute_content_hash(str(snippet.get("channelId", "")))[:8],
+        "author_name": channel_title,
+        "author_id": channel_id,
+        "author_profile_url": f"https://www.youtube.com/channel/{channel_id}" if channel_id else "",
+        "author_hash": compute_content_hash(channel_id)[:8],
         "content_hash": compute_content_hash(content),
         "brand_scope": classify_brand_scope(query_used, combined_text, base_dir),
         "product": product,
@@ -206,7 +221,7 @@ def get_last_collection_status():
 
 
 def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
-    global _LAST_COLLECTION_STATUS
+    global _LAST_COLLECTION_STATUS, _COLLECTION_ERRORS
     load_env(base_dir)
     api_key = os.environ.get("YOUTUBE_API_KEY", "")
     run_id = run_id or make_run_id()
@@ -214,6 +229,7 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
         "attempts": [], "status": "running", "fresh_count": 0,
         "last_success_at": None, "error": None,
     }
+    _COLLECTION_ERRORS = []
     print(f"[YouTube Collector] Run ID: {run_id}")
 
     if not api_key or api_key == "your_youtube_api_key":
@@ -225,7 +241,7 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
 
     if not check_youtube_reachable():
         print("[WARN] YouTube API not reachable. Skipping gracefully.")
-        _LAST_COLLECTION_STATUS.update(status="skipped", error="YouTube API is not reachable")
+        _LAST_COLLECTION_STATUS.update(status="failed", error="YouTube API is not reachable")
         return []
 
     published_after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -236,7 +252,12 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
     for query in SEARCH_QUERIES:
         print(f"  Searching YouTube: '{query}'")
         _LAST_COLLECTION_STATUS["attempts"].append({"method": "youtube_search", "query": query})
+        errors_before = len(_COLLECTION_ERRORS)
         videos = search_videos(api_key, query, MAX_RESULTS_PER_QUERY, published_after, timeout=15)
+        had_errors = len(_COLLECTION_ERRORS) > errors_before
+        _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = (
+            "partial" if videos and had_errors else "success" if videos else "failed" if had_errors else "empty"
+        )
         total_quota += 100
 
         for video in videos:
@@ -265,10 +286,17 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
     out_path = base_dir / "data" / "raw" / f"{run_id}_youtube.jsonl"
     save_jsonl(all_mentions, out_path)
     print(f"  Saved to {out_path}")
+    final_status = (
+        "partial" if all_mentions and _COLLECTION_ERRORS
+        else "success" if all_mentions
+        else "failed" if _COLLECTION_ERRORS
+        else "empty"
+    )
     _LAST_COLLECTION_STATUS.update(
-        status="success" if all_mentions else "empty",
+        status=final_status,
         fresh_count=len(all_mentions),
         last_success_at=now_iso() if all_mentions else None,
+        error="; ".join(_COLLECTION_ERRORS[:3]) or None,
     )
     return all_mentions
 

@@ -3,10 +3,13 @@
 
 import csv
 import json
+import os
 import re
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, TextIO, Tuple
 from urllib.parse import urljoin, urlparse
 
 import yaml
@@ -243,6 +246,22 @@ def calc_engagement_rate(likes: Optional[int], views: Optional[int]) -> Optional
 
 # ---- File I/O Helpers ----
 
+@contextmanager
+def _atomic_text_writer(path: Path) -> Iterator[TextIO]:
+    """Write a text artifact atomically so readers never observe truncation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, path)
+    finally:
+        Path(temporary_name).unlink(missing_ok=True)
+
 def read_tsv(path: Path) -> List[Dict[str, str]]:
     """Read a TSV file into a list of dicts."""
     if not path.exists():
@@ -253,10 +272,9 @@ def read_tsv(path: Path) -> List[Dict[str, str]]:
 
 def write_tsv(path: Path, rows: List[Dict[str, Any]], fieldnames: Optional[List[str]] = None) -> None:
     """Write a list of dicts to a TSV file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     if fieldnames is None and rows:
         fieldnames = list(rows[0].keys())
-    with path.open("w", encoding="utf-8") as f:
+    with _atomic_text_writer(path) as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames or [], delimiter="\t", extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
@@ -272,8 +290,7 @@ def read_json(path: Path) -> Any:
 
 def write_json(path: Path, data: Any) -> None:
     """Write data to a JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
+    with _atomic_text_writer(path) as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
@@ -292,7 +309,6 @@ def read_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 def write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> None:
     """Write a list of dicts to a JSONL file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
+    with _atomic_text_writer(path) as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")

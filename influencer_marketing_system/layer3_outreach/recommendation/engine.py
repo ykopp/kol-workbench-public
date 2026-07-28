@@ -86,7 +86,11 @@ class RecommendationEngine:
             analysis_data = {}
 
         # 1. Dedup
-        unique_profiles, removed = deduplicate(profiles, strict=True)
+        unique_profiles, removed = deduplicate(
+            profiles,
+            strict=True,
+            preferred_creator_ids=set(analysis_data),
+        )
         if removed:
             print(f"[L3] Removed {len(removed)} duplicates")
 

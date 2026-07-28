@@ -1,8 +1,8 @@
-# Lumos KOL Workbench
+# KOL Workbench
 
 一个供个人或小团队本地使用的 KOL 发现、证据审核、合作评分和公开舆情监控工作台。仓库只包含程序、测试、通用配置与虚构演示数据，不包含真实 KOL 名单、联系方式、内部预算、历史合作记录、API 密钥或作者本机路径。
 
-公开仓库：<https://github.com/ykopp/lumos-kol-workbench-public>
+公开仓库：<https://github.com/ykopp/kol-workbench-public>
 
 ## 一键启动
 
@@ -11,16 +11,18 @@
 - macOS：双击 `launch.command`。
 - Windows：双击 `launch_windows.bat`。
 
-首次运行会在仓库内安装独立环境并生成虚构演示数据；以后再次双击会直接启动，只有依赖清单变化时才会重新安装。浏览器通常会打开 <http://localhost:8501>。
+首次运行会在仓库内安装独立环境并生成虚构演示数据；以后再次双击会直接启动，只有依赖清单变化或本地环境需要修复时才会重新安装。启动器会验证 Python 3.11+，并可自动恢复缺少 `pip` 的托管 `.venv`。浏览器通常会打开 <http://localhost:8501>。
+
+本地启动器和仓库内 Streamlit 配置固定绑定 `127.0.0.1`，不会监听局域网接口。该工作台没有远程访问认证；不要通过 `--server.address 0.0.0.0`、端口转发或公网代理对外暴露。
 
 ## 一键更新
 
-开始更新前先关闭正在运行的 Lumos 页面和终端窗口。
+开始更新前先关闭正在运行的 KOL Workbench 页面和终端窗口。
 
 - macOS：双击 `update.command`。
 - Windows：双击 `update_windows.bat`。
 
-更新器只会把干净的 `main` 分支安全快进到 GitHub 最新版本，然后自动启动系统。它不会执行强制覆盖，也不会改动被 Git 忽略的 `.env`、数据库、浏览器状态、搜索结果和导出文件。发现源码有本地改动、当前不是 `main` 分支或无法连接 GitHub 时，更新器会停止并显示原因。
+更新器只会从官方 `ykopp/kol-workbench-public` GitHub HTTPS 或 SSH 地址，把干净的 `main` 分支安全快进到最新版本，然后自动启动系统。它不会执行强制覆盖，也不会改动被 Git 忽略的 `.env`、数据库、浏览器状态、搜索结果和导出文件。发现远程地址不匹配、源码有本地改动、当前不是 `main` 分支或无法连接 GitHub 时，更新器会停止并显示原因。
 
 已经在使用旧版本的同事需要先在项目目录执行一次：
 
@@ -28,21 +30,21 @@
 git pull --ff-only origin main
 ```
 
-获得更新入口后，以后只需双击对应的更新文件。通过 GitHub ZIP 下载的目录没有 Git 历史，不能自动更新；应重新使用 `git clone https://github.com/ykopp/lumos-kol-workbench-public.git` 安装一次。
+获得更新入口后，以后只需双击对应的更新文件。通过 GitHub ZIP 下载的目录没有 Git 历史，不能自动更新；应重新使用 `git clone https://github.com/ykopp/kol-workbench-public.git` 安装一次。
 
-进入首页 `Find KOLs`，选择平台、市场并填写产品或创作者主题；展开 `Target profile` 还可指定创作者类型、创作者年龄、受众年龄、受众侧重、兴趣、内容语言和粉丝区间。点击 `Find KOLs` 后默认只运行免费公开网页搜索，同一搜索条件会缓存 24 小时，避免重复查询。`Offline demo` 会完整生成可下载名单，但所有账号均为虚构对象，也不会写入真实候选库。
+进入首页 `Find & review > Find KOLs`，选择平台、市场并填写产品或创作者主题；展开 `Target profile` 还可指定创作者类型、创作者年龄、受众年龄、受众侧重、兴趣、内容语言和粉丝区间。点击 `Find KOLs` 后默认只运行免费公开网页搜索，同一搜索条件会缓存 24 小时，避免重复查询。`Offline demo` 会完整生成可下载名单，但所有账号均为虚构对象，也不会写入真实候选库。页面的 `Recent searches` 会保留最近运行的成功、部分成功或失败状态，以及与上次同条件搜索相比的新增、重复和消失数量。
 
 也可以使用命令行：
 
 ```bash
-git clone https://github.com/ykopp/lumos-kol-workbench-public.git
-cd lumos-kol-workbench-public
+git clone https://github.com/ykopp/kol-workbench-public.git
+cd kol-workbench-public
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python scripts/bootstrap_demo_data.py
-streamlit run influencer_marketing_system/app.py
+streamlit run influencer_marketing_system/app.py --server.address 127.0.0.1
 ```
 
 演示数据中的创作者均为虚构对象，链接使用 `example.invalid`，仅用于理解页面和评分流程，不能用于真实联系或投放决策。初始化脚本发现已有用户数据时不会覆盖。
@@ -50,14 +52,34 @@ streamlit run influencer_marketing_system/app.py
 ## 主要能力
 
 - `Find KOLs`：零 API 快速生成 YouTube/Instagram/TikTok 候选名单，可按目标画像排序或严格筛选并下载 CSV/TSV。
-- `Historical Library`：管理经审核的 KOL 资料与来源。
-- `Discover New KOLs`：从历史 skill 产物、公开网页搜索或 CSV/TSV 导入中发现候选。
+- `Creator library`：管理经审核的 KOL 资料与来源。
+- `Evidence review`：审核从历史 skill 产物、公开网页搜索、监控或 CSV/TSV 导入的候选。
+- `Similar creators`：提交一个 YouTube/Instagram/TikTok KOL 主页链接，或从合作优质池选择种子，向公开网络召回并评分新的相似 KOL。
 - `L1 Collection`：采集并整理 YouTube、Instagram、TikTok、Reddit 候选和证据。
 - `L2 Analysis`：计算内容质量、传播、受众匹配、技能和综合分，并显示置信度。
 - `L3 Outreach`：按曝光、评测背书、转化、竞品受众四类目标输出合作建议与预算区间。
-- `PR & Social Monitor`：手动运行 YouTube、Reddit 与公开网页监控，生成可追溯报告。
+- `PR & Social Monitor`：手动运行 YouTube、Reddit 与公开网页监控，生成可追溯报告，并把有公开作者身份和内容证据的个人创作者送入候选审核。
 
 所有采集和监控都由用户手动触发，不包含定时任务。
+
+## 找相似 KOL 与合作优质池
+
+进入 `Analysis & recommendations > Similar creators`，可选择三种模式：
+
+1. `KOL link`：粘贴一个 YouTube、Instagram 或 TikTok 创作者主页，填写希望保持相似的主题，并搜索新的相似账号。
+2. `Quality pool`：录入已完成合作的目标、实际/目标指标、成本效率、内容质量、执行和品牌适配评分；高分对象进入潜力或已验证优质池，再作为搜索种子。
+3. `Compare current pool`：只比较历史库与现有候选，不访问公开网络。
+
+一次高分合作只会进入 `promising`。至少两次同一细分类型的成功合作、分数和证据置信度均达标后，才进入 `proven`。缺失的效果或成本指标保持未知，不按零分处理；合规或品牌安全风险会阻止对象进入可用优质池。
+
+相似搜索同时输出：
+
+- `similarity_score`：内容、平台、市场和规模等公开特征的相似程度。
+- `replacement_score`：证据覆盖惩罚后的替代代理分；只有提供目标画像证据时才会同时纳入目标匹配，`replacement_basis` 会说明计算依据。
+- `similarity_confidence`：可比较维度的证据覆盖率。
+- `similarity_reasons` 与 `similarity_unknown_fields`：可复核的相似原因和缺失数据。
+
+所有外部召回结果仍先进入 `discovery_candidates.tsv`，必须在 `Evidence review` 审批后才能进入 L2/L3。合作复盘、优质池和每次种子搜索关系分别保存在本机被 Git 忽略的数据目录，不会提交到公共仓库。
 
 ## YouTube、TikTok 与 Instagram 搜索
 
@@ -82,6 +104,8 @@ streamlit run influencer_marketing_system/app.py
 6. KOL 主名单默认排除明确的 IBD、品牌、媒体和机构账号；被排除对象仍在页面和 diagnostics JSON 中保留分类原因，便于审计或转到渠道/PR 工作流。
 7. `unknown` 表示公开证据不足以确认个人身份，会保留为 `needs_review`，不会被描述为已确认个人 KOL。
 8. 最终导出 CSV/TSV，并且只有 KOL 主名单会写入 discovery pool；评分前仍需补充粉丝、受众地域、近期内容和品牌安全证据。
+9. 在 `Evidence review` 中选择候选并记录 `Approve`、`Needs evidence` 或 `Reject`。批准会把候选移入历史库和 `creator_profiles.tsv`；需补证据和拒绝会保留原因、审核人、时间及事件记录。未经批准的发现结果不会进入 L2/L3 合作评分。
+10. 每次首页搜索都会写入 `data/processed/search_runs.jsonl`；记录不保存账号 handle、主页 URL、凭据或本机绝对路径。
 
 ### 定向找 KOL
 
@@ -170,6 +194,8 @@ python -m influencer_marketing_system.layer3_outreach.pipeline
 ```bash
 python sentiment_monitor/scripts/run_pipeline.py weekly --days 7 --web-source auto
 ```
+
+监控完成后进入 `PR & competitor monitor > PR & social monitor`。只有与当前运行窗口对齐、包含公开内容链接、可追溯作者主页且未被判定为品牌/门店/媒体/机构的记录，才能通过 `Add selected to evidence review` 进入候选池；它们仍需人工批准后才会参与评分。
 
 离线验证流程：
 

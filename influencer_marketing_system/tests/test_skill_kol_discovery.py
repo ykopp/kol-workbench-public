@@ -1,4 +1,8 @@
 import csv
+import sys
+from types import SimpleNamespace
+
+import pytest
 
 from influencer_marketing_system.layer1_collection.sources.brand_kol import BrandKOLDataSource
 from influencer_marketing_system.layer1_collection.sources.account_classifier import classify_account
@@ -14,6 +18,7 @@ from influencer_marketing_system.layer1_collection.sources.live_web_kol_discover
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_social_search_queries
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import build_tiktok_search_queries
 from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery import SkillKOLDiscoverySource
+from influencer_marketing_system.layer1_collection.sources.tiktok_source import TikTokDataSource
 from influencer_marketing_system.scripts.discover_kol_candidates import main as discovery_cli_main
 from influencer_marketing_system.scripts.discover_kol_candidates import load_search_result_rows
 from influencer_marketing_system.shared.models import CreatorProfile
@@ -627,7 +632,8 @@ def test_live_web_discovery_uses_market_query_builder_by_default(tmp_path, monke
         return []
 
     monkeypatch.setattr(LiveWebKOLDiscoverySource, "_search_with_ddgs", fake_search)
-    source = LiveWebKOLDiscoverySource(evidence_parser=parser)
+    source = LiveWebKOLDiscoverySource(fetcher=lambda _query: "", evidence_parser=parser)
+    source.use_ddgs = True
 
     source.discover_profiles(market="North America", max_results=1)
 
@@ -673,6 +679,127 @@ def test_instagram_public_metadata_parses_open_graph_counts():
     assert metadata["following"] == 1_932
     assert metadata["total_posts"] == 3_556
     assert metadata["display_name"] == "The Velographer"
+    assert metadata["handle"] == "the.velographer"
+
+
+def test_instagram_public_enrichment_rejects_mismatched_returned_handle():
+    page_html = (
+        '<meta property="og:description" content="987K Followers, 12 Following, '
+        '50 Posts - See Instagram photos and videos from Wrong Account (@wrong)" />'
+    )
+    profile = CreatorProfile(
+        creator_id="instagram_expected",
+        name="@expected",
+        handle="expected",
+        platform="instagram",
+        profile_url="https://www.instagram.com/expected/",
+    )
+    enricher = InstagramFreeEnrichmentSource(public_fetcher=lambda url: page_html)
+
+    enriched = enricher.enrich_profiles_public([profile])
+
+    assert enriched[0].followers is None
+    assert enriched[0].name == "@expected"
+    assert enricher.last_summary["enriched"] == 0
+    assert enricher.last_summary["errors"] == [
+        "@expected: public metadata handle mismatch (@wrong)"
+    ]
+
+
+def test_imported_results_require_requested_platform_domain(tmp_path):
+    source = LiveWebKOLDiscoverySource(
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path / "KOL_PR")
+    )
+
+    profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "@inventedcreator smart bike helmet review",
+                "snippet": "Instagram cycling creator",
+                "url": "https://example.com/not-social",
+            }
+        ],
+        platform="instagram",
+        relevance_terms=["smart bike helmet"],
+    )
+
+    assert profiles == []
+    assert source.last_evidence_links == {}
+
+
+def test_ddgs_results_require_platform_domain_in_url(tmp_path, monkeypatch):
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query, max_results):
+            return [
+                {
+                    "href": "https://example.com/not-social",
+                    "title": "Instagram @inventedcreator",
+                    "body": "instagram.com smart bike helmet creator",
+                },
+                {
+                    "href": "https://www.instagram.com/actualcreator/",
+                    "title": "Actual creator",
+                    "body": "smart bike helmet creator",
+                },
+            ]
+
+    monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=FakeDDGS))
+    source = LiveWebKOLDiscoverySource(
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path / "KOL_PR")
+    )
+
+    rows = source._search_with_ddgs("smart bike helmet", platform="instagram")
+
+    assert rows == [
+        {
+            "url": "https://www.instagram.com/actualcreator/",
+            "title": "Actual creator",
+            "snippet": "smart bike helmet creator",
+        }
+    ]
+
+
+def test_tiktok_direct_search_routes_through_public_web(monkeypatch):
+    seen = {}
+
+    def fake_discover(self, **kwargs):
+        seen.update(kwargs)
+        self.last_query_diagnostics = [{"status": "ok", "query": kwargs["queries"][0]}]
+        return [
+            CreatorProfile(
+                creator_id="tiktok_actualcreator",
+                name="Actual Creator",
+                handle="actualcreator",
+                platform="tiktok",
+                profile_url="https://www.tiktok.com/@actualcreator",
+            )
+        ]
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", fake_discover)
+
+    source = TikTokDataSource()
+    rows = source.search("bike helmet review", max_results=2)
+
+    assert rows[0]["profile_url"] == "https://www.tiktok.com/@actualcreator"
+    assert all(query.startswith("site:tiktok.com") for query in seen["queries"])
+    assert source.last_search_diagnostics[0]["status"] == "ok"
+
+
+def test_tiktok_direct_search_surfaces_public_web_failure(monkeypatch):
+    def fake_discover(self, **kwargs):
+        self.last_query_diagnostics = [{"status": "error", "error": "network blocked"}]
+        return []
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", fake_discover)
+
+    with pytest.raises(RuntimeError, match="network blocked"):
+        TikTokDataSource().search("bike helmet review", max_results=2)
 
 
 def test_instagram_public_enrichment_adds_metrics_without_login_or_api():

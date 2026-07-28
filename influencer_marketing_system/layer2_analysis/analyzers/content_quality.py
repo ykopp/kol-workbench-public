@@ -89,6 +89,7 @@ def analyze_content_quality(
     return {
         "total_score": min(total, 100),
         "grade": _score_to_grade(total),
+        "quality_status": "available",
         "dimensions": {
             "structure_completeness": structure_score,
             "visual_quality": visual_score,
@@ -216,11 +217,12 @@ def _empty_result() -> Dict[str, Any]:
     return {
         "total_score": 0.0,
         "grade": "N/A",
+        "quality_status": "unknown",
         "dimensions": {
-            "structure_completeness": 0,
-            "visual_quality": 0,
-            "seo_coverage": 0,
-            "narrative_ability": 0,
+            "structure_completeness": None,
+            "visual_quality": None,
+            "seo_coverage": None,
+            "narrative_ability": None,
         },
         "notes": "无有效内容数据",
         "content_type_distribution": {},

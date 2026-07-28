@@ -117,6 +117,7 @@ def _read_search_results(path):
         raise FileNotFoundError(path)
     files = sorted(path.rglob("*.json")) + sorted(path.rglob("*.jsonl")) if path.is_dir() else [path]
     results = []
+    errors = []
     for file_path in files:
         try:
             if file_path.suffix == ".jsonl":
@@ -125,13 +126,14 @@ def _read_search_results(path):
             else:
                 with open(file_path, encoding="utf-8") as handle:
                     payload = json.load(handle)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            errors.append(f"{file_path.name}: {str(exc)[:200]}")
             continue
         if isinstance(payload, dict):
             payload = payload.get("results") or payload.get("items") or payload.get("mentions") or []
         if isinstance(payload, list):
             results.extend(item for item in payload if isinstance(item, dict) and item.get("url"))
-    return results
+    return results, errors
 
 
 def _get_last30days_runner():
@@ -232,12 +234,14 @@ def collect(base_dir, mode="none", search_results_file=None, days=7, run_id=None
             _status("skipped", error="--search-results-file is required for web-source=file", attempts=attempts)
             return []
         try:
-            results = _read_search_results(search_results_file)
+            results, errors = _read_search_results(search_results_file)
         except FileNotFoundError:
-            _status("skipped", error=f"search results file not found: {search_results_file}", attempts=attempts)
+            _status("failed", error=f"search results file not found: {search_results_file}", attempts=attempts)
             return []
         save_web_results(base_dir, results, run_id=run_id)
-        _status("success" if results else "empty", len(results), attempts=attempts)
+        error = "; ".join(errors[:3]) or None
+        status = "partial" if results and errors else "success" if results else "failed" if errors else "empty"
+        _status(status, len(results), error=error, attempts=attempts)
         return results
     if mode == "last30days" or mode == "auto":
         try:
@@ -246,7 +250,7 @@ def collect(base_dir, mode="none", search_results_file=None, days=7, run_id=None
             results, error = [], str(exc)
         if error:
             # An unavailable/failed adapter is a skipped web source, never a search success.
-            _status("skipped", error=error, attempts=attempts)
+            _status("skipped" if mode == "auto" else "failed", error=error, attempts=attempts)
             return []
         if results:
             save_web_results(base_dir, results, run_id=run_id)
@@ -268,6 +272,14 @@ def save_web_results(base_dir, results, run_id=None):
         if isinstance(r, dict) and r.get("url"):
             title = r.get("title", "")
             snippet = r.get("snippet", "") or r.get("content", "")
+            author_name = r.get("author") or r.get("creator") or r.get("channel") or ""
+            author_profile_url = (
+                r.get("author_profile_url")
+                or r.get("profile_url")
+                or r.get("author_url")
+                or r.get("channel_url")
+                or ""
+            )
             mentions.append({
                 "run_id": run_id,
                 "source": "web",
@@ -278,7 +290,10 @@ def save_web_results(base_dir, results, run_id=None):
                 "content_excerpt": snippet[:400],
                 "published_at": r.get("date", ""),
                 "captured_at": now_iso(),
-                "author_hash": compute_content_hash(str(r.get("author", "")))[:8] if r.get("author") else "",
+                "author_name": author_name,
+                "author_handle": r.get("author_handle") or r.get("handle") or "",
+                "author_profile_url": author_profile_url,
+                "author_hash": compute_content_hash(str(author_name))[:8] if author_name else "",
                 "content_hash": compute_content_hash(title, snippet),
                 "brand_scope": r.get("brand_scope", "lumos"),
                 "product": "unknown",

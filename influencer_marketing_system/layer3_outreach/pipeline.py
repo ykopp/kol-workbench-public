@@ -80,7 +80,11 @@ class L3Pipeline:
             warnings.append("L2 analysis_results.json not found; recommendations use profile-only scoring")
 
         # 1. Dedup
-        unique_profiles, removed = deduplicate(profiles, strict=True)
+        unique_profiles, removed = deduplicate(
+            profiles,
+            strict=True,
+            preferred_creator_ids=set(analysis_data),
+        )
         unique_creator_ids = {p.creator_id for p in unique_profiles if p.creator_id}
         covered_creator_ids = unique_creator_ids.intersection(analysis_data.keys())
         missing_l2_count = max(len(unique_creator_ids) - len(covered_creator_ids), 0)

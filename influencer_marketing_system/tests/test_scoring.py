@@ -250,6 +250,78 @@ def test_scored_but_no_evidence_stays_manual_review_not_normal_priority():
     assert "underperforming" not in notes
 
 
+def test_url_and_date_without_performance_metrics_stays_manual_review():
+    profile = CreatorProfile(
+        creator_id="youtube_url_only",
+        name="URL Only Creator",
+        platform="youtube",
+        followers=100_000,
+    )
+
+    score = calculate_cooperation_score(
+        profile,
+        {
+            "content_quality_score": 90,
+            "content_spread_score": 90,
+            "audience_match_score": 90,
+            "scoring_confidence": 0.9,
+            "score_detail": {
+                "content_count": 1,
+                "evidence": [
+                    {
+                        "url": "https://www.youtube.com/watch?v=urlonly",
+                        "published_at": date.today().isoformat(),
+                    }
+                ],
+            },
+        },
+    )
+
+    assert score["review_status"] == "Needs Review"
+    assert score["priority"] == "reserve"
+    assert score["estimated_budget_usd"] == 0
+    assert score["budget_range_usd"] == "Needs Review"
+    assert score["score_explanation"]["evidence_backed_performance"]["status"] == "unknown"
+    assert "missing_performance_evidence" in score["data_quality_notes"]
+
+
+def test_unknown_followers_force_manual_review_without_nano_budget():
+    profile = CreatorProfile(
+        creator_id="youtube_unknown_followers",
+        name="Unknown Followers Creator",
+        platform="youtube",
+        followers=None,
+    )
+
+    score = calculate_cooperation_score(
+        profile,
+        {
+            "content_quality_score": 90,
+            "content_spread_score": 90,
+            "audience_match_score": 90,
+            "scoring_confidence": 0.9,
+            "score_detail": {
+                "content_count": 1,
+                "evidence": [
+                    {
+                        "url": "https://www.youtube.com/watch?v=unknownfollowers",
+                        "views": 250_000,
+                        "likes": 10_000,
+                        "published_at": date.today().isoformat(),
+                    }
+                ],
+            },
+        },
+    )
+
+    assert score["review_status"] == "Needs Review"
+    assert score["priority"] == "reserve"
+    assert score["follower_tier"] == "unknown"
+    assert score["estimated_budget_usd"] == 0
+    assert score["budget_range_usd"] == "Needs Review"
+    assert "missing_followers" in score["data_quality_notes"]
+
+
 def test_budget_model_uses_content_type_multiplier():
     profile = CreatorProfile(
         creator_id="budget_creator",

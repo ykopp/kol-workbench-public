@@ -5,10 +5,15 @@ with automatic path resolution relative to the data/ directory.
 """
 
 
+import json
+import os
 import sqlite3
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Union
 from urllib.parse import urlparse
 
 from .models import (
@@ -23,6 +28,8 @@ from .utils import read_json, read_jsonl, read_tsv, write_json, write_jsonl, wri
 # -- Project root resolution
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DATA_ROOT = _PROJECT_ROOT / "data"
+_REVIEW_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+_REVIEW_THREAD_LOCKS_GUARD = threading.Lock()
 
 KOL_LIBRARY_FIELDS = [
     "creator_id",
@@ -43,6 +50,16 @@ KOL_LIBRARY_FIELDS = [
     "target_match_reasons",
     "target_unknown_fields",
     "targeting_summary",
+    "seed_creator_id",
+    "seed_profile_url",
+    "similarity_score",
+    "replacement_score",
+    "replacement_basis",
+    "similarity_confidence",
+    "similarity_dimensions",
+    "similarity_reasons",
+    "similarity_unknown_fields",
+    "similarity_run_id",
     "source_pool",
     "source_file",
     "source_query",
@@ -53,6 +70,10 @@ KOL_LIBRARY_FIELDS = [
     "http_status",
     "checked_at",
     "needs_review",
+    "review_status",
+    "review_reason",
+    "reviewer",
+    "reviewed_at",
     "collected_at",
     "updated_at",
 ]
@@ -80,6 +101,46 @@ class DataStore:
         self.raw = self.root / "raw"
         self.processed = self.root / "processed"
         self.reports = self.root / "reports"
+        self.evidence_path = self.processed / "evidence_records.jsonl"
+        self.review_events_path = self.processed / "discovery_review_events.jsonl"
+        self.review_lock_path = self.processed / ".discovery_review.lock"
+
+    @property
+    def _review_thread_lock(self) -> threading.RLock:
+        key = str(self.review_lock_path.resolve())
+        with _REVIEW_THREAD_LOCKS_GUARD:
+            return _REVIEW_THREAD_LOCKS.setdefault(key, threading.RLock())
+
+    @contextmanager
+    def _exclusive_review_lock(self, timeout: float = 10.0) -> Iterator[None]:
+        """Serialize multi-file review decisions across Streamlit sessions/processes."""
+        self.processed.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + timeout
+        with self._review_thread_lock:
+            while True:
+                try:
+                    descriptor = os.open(
+                        self.review_lock_path,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    )
+                    os.write(descriptor, str(os.getpid()).encode("ascii", errors="ignore"))
+                    os.close(descriptor)
+                    break
+                except FileExistsError:
+                    try:
+                        stale = time.time() - self.review_lock_path.stat().st_mtime > 120
+                    except FileNotFoundError:
+                        continue
+                    if stale:
+                        self.review_lock_path.unlink(missing_ok=True)
+                        continue
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for the discovery review lock")
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                self.review_lock_path.unlink(missing_ok=True)
 
     # ---- Creator Profiles ----
 
@@ -99,16 +160,30 @@ class DataStore:
 
     def load_historical_library(self, path: Optional[Path] = None) -> List[Dict[str, Any]]:
         """Load retained historical KOL records."""
-        from influencer_marketing_system.shared.kol_search_store import read_kol_records
+        from influencer_marketing_system.shared.kol_search_store import KOLSearchStore
 
-        return read_kol_records(path or self.processed / "historical_library.tsv")
+        file_path = path or self.processed / "historical_library.tsv"
+        return KOLSearchStore(
+            data_root=self.root,
+            historical_path=file_path,
+            discovery_path=self.processed / "discovery_candidates.tsv",
+        ).load_historical_library()
 
     def save_historical_library(self, rows: List[Dict[str, Any]], path: Optional[Path] = None) -> Path:
         """Save historical KOL records without changing creator_profiles.tsv."""
-        from influencer_marketing_system.shared.kol_search_store import write_kol_records
+        from influencer_marketing_system.shared.kol_search_store import KOLSearchStore
 
         file_path = path or self.processed / "historical_library.tsv"
-        write_kol_records(file_path, rows)
+        self._persist_evidence_from_rows(rows)
+        storage_rows = [
+            {key: value for key, value in row.items() if key != "evidence_records"}
+            for row in rows
+        ]
+        KOLSearchStore(
+            data_root=self.root,
+            historical_path=file_path,
+            discovery_path=self.processed / "discovery_candidates.tsv",
+        ).save_historical_library(storage_rows)
         return file_path
 
     def upsert_historical_library(
@@ -129,13 +204,18 @@ class DataStore:
             discovery_path=self.processed / "discovery_candidates.tsv",
         )
         normalized_rows = [row.to_dict() if hasattr(row, "to_dict") else dict(row) for row in rows]
+        storage_rows = [
+            {key: value for key, value in row.items() if key != "evidence_records"}
+            for row in normalized_rows
+        ]
         store.upsert_historical_records(
-            normalized_rows,
+            storage_rows,
             source_pool="historical",
             source_file=source_file,
             source_query=source_query,
             needs_review=False,
         )
+        self._persist_evidence_from_rows(normalized_rows)
         return file_path
 
     def ensure_historical_library_from_profiles(self) -> Path:
@@ -153,16 +233,30 @@ class DataStore:
 
     def load_discovery_candidates(self, path: Optional[Path] = None) -> List[Dict[str, Any]]:
         """Load newly discovered KOL candidates that have not been promoted to history."""
-        from influencer_marketing_system.shared.kol_search_store import read_kol_records
+        from influencer_marketing_system.shared.kol_search_store import KOLSearchStore
 
-        return read_kol_records(path or self.processed / "discovery_candidates.tsv")
+        file_path = path or self.processed / "discovery_candidates.tsv"
+        return KOLSearchStore(
+            data_root=self.root,
+            historical_path=self.processed / "historical_library.tsv",
+            discovery_path=file_path,
+        ).load_discovery_candidates()
 
     def save_discovery_candidates(self, rows: List[Dict[str, Any]], path: Optional[Path] = None) -> Path:
         """Save the discovery candidate pool."""
-        from influencer_marketing_system.shared.kol_search_store import write_kol_records
+        from influencer_marketing_system.shared.kol_search_store import KOLSearchStore
 
         file_path = path or self.processed / "discovery_candidates.tsv"
-        write_kol_records(file_path, rows)
+        self._persist_evidence_from_rows(rows)
+        storage_rows = [
+            {key: value for key, value in row.items() if key != "evidence_records"}
+            for row in rows
+        ]
+        KOLSearchStore(
+            data_root=self.root,
+            historical_path=self.processed / "historical_library.tsv",
+            discovery_path=file_path,
+        ).save_discovery_candidates(storage_rows)
         return file_path
 
     def upsert_discovery_candidates(
@@ -183,14 +277,243 @@ class DataStore:
             discovery_path=file_path,
         )
         normalized_rows = [row.to_dict() if hasattr(row, "to_dict") else dict(row) for row in rows]
+        storage_rows = [
+            {key: value for key, value in row.items() if key != "evidence_records"}
+            for row in normalized_rows
+        ]
         store.upsert_discovery_candidates(
-            normalized_rows,
+            storage_rows,
             source_pool="discovery",
             source_file=source_file,
             source_query=source_query,
             needs_review=True,
         )
+        self._persist_evidence_from_rows(normalized_rows)
         return file_path
+
+    def review_discovery_candidate(
+        self,
+        creator_id: str,
+        status: str,
+        *,
+        reason: str = "",
+        reviewer: str = "team",
+        reviewed_at: str = "",
+    ) -> bool:
+        """Apply one review decision to a discovery candidate."""
+        return bool(
+            self.review_discovery_candidates(
+                [creator_id],
+                status,
+                reason=reason,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+            )
+        )
+
+    def review_discovery_candidates(
+        self,
+        creator_ids: List[str],
+        status: str,
+        *,
+        reason: str = "",
+        reviewer: str = "team",
+        reviewed_at: str = "",
+    ) -> int:
+        """Review a batch and promote only approved rows into scoring inputs."""
+        with self._exclusive_review_lock():
+            return self._review_discovery_candidates_unlocked(
+                creator_ids,
+                status,
+                reason=reason,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+            )
+
+    def _review_discovery_candidates_unlocked(
+        self,
+        creator_ids: List[str],
+        status: str,
+        *,
+        reason: str = "",
+        reviewer: str = "team",
+        reviewed_at: str = "",
+    ) -> int:
+        """Apply a review decision while the cross-process review lock is held."""
+        from influencer_marketing_system.shared.kol_search_store import (
+            REVIEW_STATUSES,
+            kol_identity_keys,
+            merge_dedupe_kol_records,
+        )
+
+        normalized_status = str(status or "").strip().lower()
+        if normalized_status not in REVIEW_STATUSES:
+            allowed = ", ".join(sorted(REVIEW_STATUSES))
+            raise ValueError(f"Unsupported discovery review status {status!r}; expected one of: {allowed}")
+        requested = {str(value).strip() for value in creator_ids if str(value).strip()}
+        if not requested:
+            return 0
+
+        discovery = self.load_discovery_candidates()
+        selected = [row for row in discovery if str(row.get("creator_id", "")).strip() in requested]
+        if not selected:
+            return 0
+
+        decision_time = reviewed_at or datetime.now().astimezone().isoformat(timespec="seconds")
+        reviewer_label = str(reviewer or "team").strip() or "team"
+        reviewed: List[Dict[str, Any]] = []
+        selected_by_id = {str(row.get("creator_id", "")).strip() for row in selected}
+        for row in discovery:
+            item = dict(row)
+            if str(item.get("creator_id", "")).strip() in selected_by_id:
+                item["needs_review"] = normalized_status in {"pending", "needs_evidence"}
+                item["review_status"] = normalized_status
+                item["review_reason"] = str(reason or "").strip()
+                item["reviewer"] = reviewer_label
+                item["reviewed_at"] = decision_time
+            reviewed.append(item)
+
+        reviewed_selected = [
+            row for row in reviewed if str(row.get("creator_id", "")).strip() in selected_by_id
+        ]
+        self._append_review_events(
+            [
+                {
+                    "creator_id": row.get("creator_id", ""),
+                    "status": normalized_status,
+                    "reason": str(reason or "").strip(),
+                    "reviewer": reviewer_label,
+                    "reviewed_at": decision_time,
+                }
+                for row in reviewed_selected
+            ]
+        )
+
+        if normalized_status != "approved":
+            self.save_discovery_candidates(reviewed)
+            if normalized_status == "rejected":
+                rejected_keys = {
+                    key for row in reviewed_selected for key in kol_identity_keys(row)
+                }
+                remaining_profiles = [
+                    profile
+                    for profile in self.load_creator_profiles()
+                    if not rejected_keys.intersection(kol_identity_keys(profile.to_dict()))
+                ]
+                self.save_creator_profiles(remaining_profiles)
+            return len(reviewed_selected)
+
+        selected_keys = {
+            key for row in reviewed_selected for key in kol_identity_keys(row)
+        }
+        historical = merge_dedupe_kol_records(
+            self.load_historical_library() + reviewed_selected
+        )
+        for row in historical:
+            if selected_keys.intersection(kol_identity_keys(row)):
+                row["needs_review"] = False
+                row["review_status"] = "approved"
+                row["review_reason"] = str(reason or "").strip()
+                row["reviewer"] = reviewer_label
+                row["reviewed_at"] = decision_time
+        self.save_historical_library(historical)
+
+        profile_rows = merge_dedupe_kol_records(
+            [profile.to_dict() for profile in self.load_creator_profiles()] + reviewed_selected
+        )
+        self.save_creator_profiles([CreatorProfile.from_dict(row) for row in profile_rows])
+        self.save_discovery_candidates(
+            [
+                row
+                for row in reviewed
+                if str(row.get("creator_id", "")).strip() not in selected_by_id
+            ]
+        )
+        return len(reviewed_selected)
+
+    def promote_discovery_candidates(
+        self,
+        creator_ids: List[str],
+        *,
+        reason: str = "",
+        reviewer: str = "team",
+        reviewed_at: str = "",
+    ) -> int:
+        """Backward-compatible approval shortcut for discovery candidates."""
+        return self.review_discovery_candidates(
+            creator_ids,
+            "approved",
+            reason=reason,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+        )
+
+    def load_discovery_review_events(self, creator_id: str = "") -> List[Dict[str, Any]]:
+        """Load append-only review events, optionally for one creator."""
+        rows = read_jsonl(self.review_events_path)
+        if creator_id:
+            rows = [row for row in rows if str(row.get("creator_id", "")) == creator_id]
+        return rows
+
+    def _append_review_events(self, events: List[Dict[str, Any]]) -> None:
+        if events:
+            write_jsonl(self.review_events_path, [*read_jsonl(self.review_events_path), *events])
+
+    # ---- Structured creator evidence ----
+
+    def load_evidence_records(
+        self,
+        creator_id: str = "",
+        *,
+        status: str = "",
+        include_legacy: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Load structured evidence and adapt legacy evidence_links on read."""
+        from influencer_marketing_system.shared.evidence_store import (
+            EvidenceStore,
+            legacy_evidence_records,
+            merge_evidence_records,
+        )
+
+        persisted = EvidenceStore(self.evidence_path).load()
+        legacy: List[Dict[str, Any]] = []
+        if include_legacy:
+            for row in [*self.load_historical_library(), *self.load_discovery_candidates()]:
+                legacy.extend(legacy_evidence_records(row))
+        rows = merge_evidence_records([*legacy, *persisted])
+        if creator_id:
+            rows = [row for row in rows if row.get("creator_id") == creator_id]
+        if status:
+            rows = [row for row in rows if row.get("status") == status]
+        return rows
+
+    def upsert_evidence_records(self, rows: List[Dict[str, Any]]) -> int:
+        """Persist structured evidence records and return the resulting row count."""
+        from influencer_marketing_system.shared.evidence_store import EvidenceStore
+
+        return len(EvidenceStore(self.evidence_path).upsert(rows))
+
+    def _persist_evidence_from_rows(self, rows: List[Dict[str, Any]]) -> None:
+        from influencer_marketing_system.shared.evidence_store import legacy_evidence_records
+
+        evidence: List[Dict[str, Any]] = []
+        for row in rows:
+            evidence.extend(legacy_evidence_records(row))
+            explicit = row.get("evidence_records") or []
+            if isinstance(explicit, str):
+                try:
+                    explicit = json.loads(explicit)
+                except json.JSONDecodeError:
+                    explicit = []
+            if isinstance(explicit, list):
+                for record in explicit:
+                    if isinstance(record, dict):
+                        item = dict(record)
+                        item.setdefault("creator_id", row.get("creator_id", ""))
+                        item.setdefault("platform", row.get("platform", ""))
+                        evidence.append(item)
+        if evidence:
+            self.upsert_evidence_records(evidence)
 
     def validate_profile_link(
         self,
@@ -260,6 +583,10 @@ class DataStore:
             "http_status": data.get("http_status", ""),
             "checked_at": data.get("checked_at", ""),
             "needs_review": data.get("needs_review", needs_review if needs_review is not None else False),
+            "review_status": data.get("review_status", ""),
+            "review_reason": data.get("review_reason", ""),
+            "reviewer": data.get("reviewer", ""),
+            "reviewed_at": data.get("reviewed_at", ""),
             "collected_at": data.get("collected_at", ""),
             "updated_at": updated_at,
         }

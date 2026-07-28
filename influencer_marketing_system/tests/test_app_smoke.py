@@ -2,6 +2,7 @@ import subprocess
 from pathlib import Path
 
 import influencer_marketing_system.app as app
+from influencer_marketing_system.shared.models import ContentMetric
 from streamlit.testing.v1 import AppTest
 
 
@@ -109,6 +110,38 @@ def test_run_pipeline_marks_subprocess_failures(monkeypatch):
     assert "partial output" in output
     assert "fatal error" in output
     assert app.pipeline_run_succeeded(output) is False
+
+
+def test_social_monitor_partial_summary_is_not_presented_as_full_success(monkeypatch, tmp_path):
+    summary = tmp_path / "data" / "processed" / "latest_run_summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text('{"status":"partial","sources":{}}', encoding="utf-8")
+
+    monkeypatch.setattr(
+        app.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout="done", stderr=""),
+    )
+    script = tmp_path / "run_pipeline.py"
+    script.write_text("", encoding="utf-8")
+
+    result = app.run_social_monitor_pipeline("weekly", script_path=script, cwd=tmp_path)
+
+    assert result.status == "partial"
+    assert result.ok is True
+    assert "completed partially" in result
+
+
+def test_creator_engagement_rate_map_averages_only_known_values():
+    rates = app.creator_engagement_rate_map(
+        [
+            ContentMetric(creator_id="creator_a", engagement_rate=4.0),
+            ContentMetric(creator_id="creator_a", engagement_rate=8.0),
+            ContentMetric(creator_id="creator_b", engagement_rate=None),
+        ]
+    )
+
+    assert rates == {"creator_a": 6.0}
 
 
 def test_pipeline_health_helpers_filter_messages_and_status():
@@ -665,6 +698,28 @@ def test_target_view_rows_and_report_include_goal_oriented_section():
     assert "质量标记：missing_views, low_confidence" in report
     assert "按曝光、评测、转化、竞品受众四类目标分拆 shortlist" in report
     assert "先补证据再报价" in report
+
+
+def test_report_handles_unknown_content_scores_without_turning_them_into_zero():
+    report = app._generate_report(
+        {
+            "creator_results": [
+                {
+                    "name": "New Creator",
+                    "platform": "youtube",
+                    "composite_score": 70,
+                    "content_quality_score": None,
+                    "content_spread_score": None,
+                    "audience_match_score": 80,
+                }
+            ]
+        },
+        app.pd.DataFrame(),
+    )
+
+    assert "均质量：未知" in report
+    assert "均传播：未知" in report
+    assert "均受众：80.0" in report
 
 
 def test_l3_data_quality_warnings_normalizes_pipeline_warnings():

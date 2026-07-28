@@ -112,11 +112,13 @@ class L2Pipeline:
             content_quality_score = quality.get("total_score", 0)
             content_spread_score = spread.get("total_score", 0)
             audience_match_score = audience.get("total_score", 0)
+            quality_status = quality.get("quality_status", "unknown" if not content else "available")
             weighted_scores = [
-                (content_quality_score, 0.25),
                 (audience_match_score, 0.25),
                 (skill_score, 0.20),
             ]
+            if quality_status != "unknown":
+                weighted_scores.append((content_quality_score, 0.25))
             if spread.get("performance_status") != "unknown":
                 weighted_scores.append((content_spread_score, 0.30))
             available_weight = sum(weight for _, weight in weighted_scores)
@@ -146,6 +148,7 @@ class L2Pipeline:
                     "ranking": score_map.get(p.creator_id, {}) if ranking_path.exists() else {},
                     "evidence": evidence,
                     "content_count": len(content),
+                    "quality_evidence_status": quality_status,
                     "performance_evidence_status": spread.get("performance_status", "unknown"),
                 },
             })

@@ -5,7 +5,6 @@ Supports TSV, JSON, Excel, and CSV output from model objects.
 
 import json
 import sys
-
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -13,15 +12,16 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from influencer_marketing_system.shared.utils import write_json, write_tsv
 
 
 CANDIDATE_EXPORT_FIELDS = [
+    "creator_id",
     "priority",
     "name",
+    "handle",
     "platform",
     "profile_url",
     "cooperation_score",
@@ -31,6 +31,7 @@ CANDIDATE_EXPORT_FIELDS = [
     "review_authority_score",
     "conversion_score",
     "competitor_audience_score",
+    "campaign_name",
     "campaign_objective",
     "suggested_product",
     "suggested_collab_type",
@@ -55,7 +56,7 @@ def export_to_tsv(
     fieldnames: Optional[List[str]] = None,
 ) -> Path:
     """Export data to TSV format."""
-    write_tsv(output_path, data, fieldnames)
+    write_tsv(output_path, [_spreadsheet_safe_row(row) for row in data], fieldnames)
     return output_path
 
 
@@ -78,7 +79,7 @@ def export_to_excel(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(str(output_path), engine="openpyxl") as writer:
         for sheet_name, rows in sheets.items():
-            df = pd.DataFrame(rows)
+            df = pd.DataFrame([_spreadsheet_safe_row(row) for row in rows])
             df.to_excel(writer, sheet_name=sheet_name, index=False)
     return output_path
 
@@ -96,7 +97,7 @@ def export_to_csv(
     with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames or [])
         writer.writeheader()
-        writer.writerows(data)
+        writer.writerows(_spreadsheet_safe_row(row) for row in data)
     return output_path
 
 
@@ -122,7 +123,11 @@ def prepare_candidate_export_rows(candidates: List[Dict[str, Any]]) -> List[Dict
             value = row.get(field)
             if isinstance(value, float):
                 row[field] = round(value, 2)
-        rows.append({field: row.get(field, "") for field in CANDIDATE_EXPORT_FIELDS})
+        rows.append(
+            _spreadsheet_safe_row(
+                {field: row.get(field, "") for field in CANDIDATE_EXPORT_FIELDS}
+            )
+        )
     return rows
 
 
@@ -164,6 +169,17 @@ def _parse_objective_scores(value: Any) -> Dict[str, Any]:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def _spreadsheet_safe(value: Any) -> Any:
+    """Prevent user-controlled text from being evaluated as a spreadsheet formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def _spreadsheet_safe_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: _spreadsheet_safe(value) for key, value in row.items()}
 
 
 def auto_export(

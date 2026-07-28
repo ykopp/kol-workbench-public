@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import sys
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -31,6 +32,7 @@ from influencer_marketing_system.layer1_collection.sources.skill_kol_discovery i
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
 from influencer_marketing_system.shared.data_store import DataStore
 from influencer_marketing_system.shared.models import CreatorProfile
+from influencer_marketing_system.shared.search_run_store import SearchRunStore
 from influencer_marketing_system.shared.targeting import (
     CREATOR_TYPES,
     TargetingCriteria,
@@ -43,6 +45,7 @@ from influencer_marketing_system.shared.utils import extract_handle, normalize_u
 DEFAULT_DATA_ROOT = _ROOT / "influencer_marketing_system" / "data"
 DEFAULT_TOPIC = "smart bike helmet, urban cycling, e-bike safety"
 SHORTLIST_FIELDS = (
+    "creator_id",
     "name",
     "handle",
     "platform",
@@ -83,6 +86,7 @@ class TeamQuickSearchResult:
     queries: list[str]
     warnings: list[str]
     targeting: dict[str, Any]
+    run_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -489,6 +493,7 @@ def _shortlist_rows(
         )
         evidence_type = "content" if is_content_evidence else "profile_only"
         row = {
+            "creator_id": _stable_creator_id(profile.platform, profile.to_dict()),
             "name": profile.name,
             "handle": profile.handle,
             "platform": profile.platform,
@@ -551,7 +556,7 @@ def _stable_creator_id(platform: str, row: dict[str, Any]) -> str:
     return f"{platform}_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
 
 
-def run_team_quick_search(
+def _execute_team_quick_search(
     *,
     platform: str = "instagram",
     market: str = "North America",
@@ -565,7 +570,9 @@ def run_team_quick_search(
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
     targeting: TargetingCriteria | dict[str, Any] | None = None,
-) -> TeamQuickSearchResult:
+    _run_store: SearchRunStore,
+    _run_id: str,
+) -> tuple[TeamQuickSearchResult, dict[str, Any]]:
     """Generate and export a shortlist using free public search or simulation."""
     platform = platform.strip().lower()
     if platform not in {"youtube", "instagram", "tiktok"}:
@@ -590,6 +597,7 @@ def run_team_quick_search(
     warnings: list[str] = []
     from_cache = False
     excluded_rows: list[dict[str, Any]] = []
+    _run_store.update_stage(_run_id, "searching_sources")
 
     cache_path = data_root / "raw" / "quick_search_cache" / (
         _cache_key(platform, market, topic, max_queries, max_results, targeting_criteria) + ".json"
@@ -757,6 +765,7 @@ def run_team_quick_search(
                 },
             )
 
+    _run_store.update_stage(_run_id, "evaluating_candidates")
     if excluded_rows:
         excluded_breakdown = Counter(row.get("account_type", "unknown") for row in excluded_rows)
         summary = ", ".join(f"{key}={value}" for key, value in sorted(excluded_breakdown.items()))
@@ -790,10 +799,12 @@ def run_team_quick_search(
             )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{platform}_{'demo_' if simulate else ''}kol_shortlist_{timestamp}"
+    run_suffix = uuid.uuid4().hex[:10]
+    filename = f"{platform}_{'demo_' if simulate else ''}kol_shortlist_{timestamp}_{run_suffix}"
     csv_path = output_dir / f"{filename}.csv"
     tsv_path = output_dir / f"{filename}.tsv"
     diagnostics_path = output_dir / f"{filename}_diagnostics.json"
+    _run_store.update_stage(_run_id, "writing_artifacts")
     _write_table(csv_path, rows, ",", "utf-8-sig")
     _write_table(tsv_path, rows, "\t", "utf-8")
     write_json(
@@ -819,6 +830,7 @@ def run_team_quick_search(
     )
 
     if persist_candidates and not simulate and rows:
+        _run_store.update_stage(_run_id, "persisting_candidates")
         store = DataStore(data_root=data_root)
         candidate_rows = []
         for row in rows:
@@ -851,7 +863,106 @@ def run_team_quick_search(
         queries=queries,
         warnings=warnings,
         targeting=targeting_criteria.to_dict(),
+        run_id=_run_id,
+    ), diagnostics
+
+
+def run_team_quick_search(
+    *,
+    platform: str = "instagram",
+    market: str = "North America",
+    topic: str = DEFAULT_TOPIC,
+    max_results: int = 20,
+    max_queries: int = 6,
+    data_root: Path | str = DEFAULT_DATA_ROOT,
+    output_dir: Path | str | None = None,
+    simulate: bool = False,
+    persist_candidates: bool = True,
+    cache_hours: int = 24,
+    search_results: list[dict[str, str]] | None = None,
+    targeting: TargetingCriteria | dict[str, Any] | None = None,
+) -> TeamQuickSearchResult:
+    """Generate a shortlist and journal the complete manual search lifecycle."""
+    root = Path(data_root)
+    criteria = (
+        targeting if isinstance(targeting, TargetingCriteria) else TargetingCriteria.from_dict(targeting)
     )
+    run_store = SearchRunStore(root)
+    run = run_store.start_run(
+        platform=platform,
+        market=market,
+        topic_summary=", ".join(parse_topic_terms(topic)),
+        targeting_summary=criteria.summary() or "none",
+        source_mode="offline_simulation" if simulate else "free_public_web",
+    )
+    run_id = str(run["run_id"])
+
+    try:
+        result, diagnostics = _execute_team_quick_search(
+            platform=platform,
+            market=market,
+            topic=topic,
+            max_results=max_results,
+            max_queries=max_queries,
+            data_root=root,
+            output_dir=output_dir,
+            simulate=simulate,
+            persist_candidates=persist_candidates,
+            cache_hours=cache_hours,
+            search_results=search_results,
+            targeting=criteria,
+            _run_store=run_store,
+            _run_id=run_id,
+        )
+    except Exception as exc:
+        run_store.finish_run(
+            run_id,
+            status="failed",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+
+    query_diagnostics = diagnostics.get("query_diagnostics", [])
+    query_errors = [row for row in query_diagnostics if row.get("status") == "error"]
+    source_status = str(diagnostics.get("status") or "").lower()
+    if (query_diagnostics and len(query_errors) == len(query_diagnostics) and not result.rows) or (
+        source_status == "error" and not result.rows
+    ):
+        final_status = "failed"
+    elif query_errors or source_status in {"partial", "error"}:
+        final_status = "partial"
+    else:
+        final_status = "success"
+    final_error = ""
+    if final_status == "failed":
+        query_error_messages = [str(row.get("error") or "").strip() for row in query_errors]
+        query_error_messages = [message for message in query_error_messages if message]
+        final_error = (
+            "; ".join(dict.fromkeys(query_error_messages))
+            or str(diagnostics.get("error") or "Search source failed")
+        )
+
+    run_store.finish_run(
+        run_id,
+        status=final_status,
+        candidate_count=len(result.rows),
+        excluded_count=len(result.excluded_rows),
+        source_mode=result.source_mode,
+        from_cache=result.from_cache,
+        source_diagnostics={
+            key: value for key, value in diagnostics.items() if key != "query_diagnostics"
+        },
+        query_diagnostics=query_diagnostics,
+        warnings=result.warnings,
+        artifact_paths={
+            "csv": result.csv_path,
+            "tsv": result.tsv_path,
+            "diagnostics": result.diagnostics_path,
+        },
+        candidate_rows=result.rows,
+        error=final_error,
+    )
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

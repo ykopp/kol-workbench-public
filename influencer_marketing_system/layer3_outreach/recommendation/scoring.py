@@ -30,11 +30,11 @@ OBJECTIVE_LABELS = {
 
 def get_follower_tier(followers: Optional[int]) -> str:
     if followers is None:
-        return "nano"
+        return "unknown"
     try:
         f = int(followers)
     except (TypeError, ValueError):
-        f = 0
+        return "unknown"
     if f < 10_000:
         return "nano"
     if f < 50_000:
@@ -91,23 +91,23 @@ def calculate_cooperation_score(
 
     evidence = _evidence(analysis)
     has_content_evidence = _has_content_evidence(evidence)
+    has_performance_evidence = _has_performance_evidence(evidence)
     missing_content_evidence = not has_content_evidence
+    missing_performance_evidence = not has_performance_evidence
     if not has_l2_signal:
         confidence = min(confidence, 0.25)
-    elif missing_content_evidence:
+    elif missing_performance_evidence:
         confidence = min(confidence, 0.45)
     data_quality_notes = _data_quality_notes(
         analysis,
         recency_status,
         missing_l2_analysis=not has_l2_signal,
         missing_content_evidence=missing_content_evidence,
+        missing_performance_evidence=missing_performance_evidence,
     )
     manual_review = _requires_manual_review(
-        profile,
-        analysis,
         evidence,
-        confidence,
-        recency_status,
+        follower_tier=tier,
         missing_l2_analysis=not has_l2_signal,
     )
     if manual_review:
@@ -118,6 +118,8 @@ def calculate_cooperation_score(
             review_notes.append("missing_followers")
         if missing_content_evidence:
             review_notes.append("missing_content_evidence")
+        if missing_performance_evidence:
+            review_notes.append("missing_performance_evidence")
         if not has_l2_signal:
             review_notes.append("missing_l2_analysis")
         data_quality_notes = _append_quality_notes(
@@ -175,7 +177,7 @@ def calculate_cooperation_score(
             spread_score,
             roi_score,
             confidence,
-            has_content_evidence,
+            has_performance_evidence,
         ),
         "notes": _generate_notes(profile, recommended_objective, priority, collab_type, data_quality_notes),
     }
@@ -355,8 +357,22 @@ def _evidence(analysis: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _has_content_evidence(evidence: List[Dict[str, Any]]) -> bool:
-    """A content row needs a usable URL before it can support performance claims."""
+    """Return whether at least one content row has a usable public URL."""
     return any(isinstance(item, dict) and str(item.get("url", "")).strip() for item in evidence)
+
+
+def _has_performance_evidence(evidence: List[Dict[str, Any]]) -> bool:
+    """Require a public content URL plus an observed numeric performance metric."""
+    metric_fields = ("views", "likes", "comments", "shares", "engagement_rate")
+    return any(
+        isinstance(item, dict)
+        and str(item.get("url", "")).strip()
+        and any(
+            isinstance(item.get(field), (int, float)) and not isinstance(item.get(field), bool)
+            for field in metric_fields
+        )
+        for item in evidence
+    )
 
 
 def _score_explanation(
@@ -364,7 +380,7 @@ def _score_explanation(
     spread_score: float,
     roi_score: float,
     confidence: float,
-    has_content_evidence: bool,
+    has_performance_evidence: bool,
 ) -> Dict[str, Any]:
     """Keep profile fit separate from observed performance in recommendation JSON."""
     return {
@@ -373,9 +389,9 @@ def _score_explanation(
             "basis": "audience and content-quality fit signals",
         },
         "evidence_backed_performance": {
-            "status": "evidence_backed" if has_content_evidence else "unknown",
-            "spread_score": round(spread_score, 2) if has_content_evidence else None,
-            "estimated_roi_score": round(roi_score, 2) if has_content_evidence else None,
+            "status": "evidence_backed" if has_performance_evidence else "unknown",
+            "spread_score": round(spread_score, 2) if has_performance_evidence else None,
+            "estimated_roi_score": round(roi_score, 2) if has_performance_evidence else None,
             "confidence": confidence,
         },
     }
@@ -387,6 +403,7 @@ def _data_quality_notes(
     *,
     missing_l2_analysis: bool = False,
     missing_content_evidence: bool = False,
+    missing_performance_evidence: bool = False,
 ) -> str:
     flags = list(analysis.get("data_quality_flags") or [])
     if recency_status == "unknown_recency":
@@ -395,32 +412,22 @@ def _data_quality_notes(
         flags.append("missing_l2_analysis")
     if missing_content_evidence:
         flags.append("missing_content_evidence")
+    if missing_performance_evidence:
+        flags.append("missing_performance_evidence")
     return ", ".join(sorted(set(flags)))
 
 
 def _requires_manual_review(
-    profile: CreatorProfile,
-    analysis: Dict[str, Any],
     evidence: List[Dict[str, Any]],
-    confidence: float,
-    recency_status: str,
     *,
+    follower_tier: str,
     missing_l2_analysis: bool = False,
 ) -> bool:
     if missing_l2_analysis:
         return True
-    if _has_content_evidence(evidence):
-        return False
-    if recency_status != "unknown_recency":
-        return False
-    flags = analysis.get("data_quality_flags") or []
-    if confidence <= 0.45:
+    if follower_tier == "unknown":
         return True
-    if profile.platform in {"instagram", "tiktok"}:
-        return True
-    if profile.followers is None:
-        return True
-    return any(flag in flags for flag in ("missing_followers", "missing_views", "missing_content_evidence"))
+    return not _has_performance_evidence(evidence)
 
 
 def _append_quality_notes(existing: str, notes: List[str]) -> str:

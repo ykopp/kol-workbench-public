@@ -1,9 +1,8 @@
 
-import re
-import textwrap
+import hashlib
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Optional
 
 
 class CacheStore:
@@ -21,7 +20,7 @@ class CacheStore:
 
     @staticmethod
     def _key(url: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9_-]", "_", url)[:120]
+        return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
     def get(self, url: str) -> Optional[dict]:
         import json
@@ -48,8 +47,18 @@ class CacheStore:
             json.dump(data, f, ensure_ascii=False)
 
     def clear_expired(self) -> int:
+        import json
+
         removed = 0
         for f in self.cache_dir.glob("*.json"):
-            if self.get(f.stem) is None:
+            try:
+                with f.open("r", encoding="utf-8") as stream:
+                    data = json.load(stream)
+                cached_at = datetime.fromisoformat(data.get("_cached_at", "2000-01-01"))
+                expired = datetime.now() - cached_at > self.ttl
+            except Exception:
+                expired = True
+            if expired:
+                f.unlink(missing_ok=True)
                 removed += 1
         return removed

@@ -409,9 +409,11 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
         if not had_errors:
             _COLLECTION_DIAGNOSTICS["successful_attempts"] += 1
         if mentions:
-            _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = "success"
+            status = "partial" if had_errors else "success"
+            error = "; ".join(_COLLECTION_DIAGNOSTICS["arctic_errors"][:3]) or None
+            _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = status
             _LAST_COLLECTION_STATUS.update(
-                status="success", fresh_count=len(mentions), last_success_at=now_iso()
+                status=status, fresh_count=len(mentions), last_success_at=now_iso(), error=error
             )
             return mentions
         _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = "failed" if had_errors else "empty"
@@ -432,9 +434,11 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
         if not had_errors:
             _COLLECTION_DIAGNOSTICS["successful_attempts"] += 1
         if mentions:
-            _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = "success"
+            status = "partial" if had_errors else "success"
+            error = "; ".join(_COLLECTION_DIAGNOSTICS["arctic_errors"][:3]) or None
+            _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = status
             _LAST_COLLECTION_STATUS.update(
-                status="success", fresh_count=len(mentions), last_success_at=now_iso()
+                status=status, fresh_count=len(mentions), last_success_at=now_iso(), error=error
             )
             return mentions
         _LAST_COLLECTION_STATUS["attempts"][-1]["status"] = "failed" if had_errors else "empty"

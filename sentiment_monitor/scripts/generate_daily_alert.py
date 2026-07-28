@@ -4,16 +4,18 @@ Lumos Sentiment Monitor - Daily Risk Alert Generator
 Scans processed mentions for high-severity items and generates alerts.
 """
 
+import argparse
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from shared import setup_base_dir, make_run_id, today_str
+from shared import setup_base_dir, make_run_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from score_mentions import (
     load_all_raw_mentions, deduplicate,
     classify_topic, classify_sentiment, classify_severity, score_mention,
+    filter_mentions_by_window,
 )
 
 
@@ -27,21 +29,25 @@ def load_all_processed(base_dir):
     return all_mentions
 
 
-def generate_alerts(base_dir):
+def generate_alerts(base_dir, days=1, now=None, run_id=None):
     """Scan mentions and generate alert report."""
+    now = now or datetime.now(timezone.utc)
     # Try processed first, fallback to raw + score
     mentions = load_all_processed(base_dir)
+    using_processed = bool(mentions)
     if not mentions:
         print("[Daily Alert] No processed data found, scoring raw mentions...")
         mentions = load_all_raw_mentions(base_dir)
-        mentions = deduplicate(mentions)
+    mentions, window_quality = filter_mentions_by_window(mentions, days=days, now=now)
+    mentions = deduplicate(mentions)
+    if not using_processed:
         for m in mentions:
             m["topic"] = classify_topic(m)
             m["sentiment"] = classify_sentiment(m)
             m["severity"] = classify_severity(m)
             m["score"] = score_mention(m)
 
-    run_id = make_run_id()
+    run_id = run_id or make_run_id()
     print(f"[Daily Alert] Run ID: {run_id}  Scanning {len(mentions)} mentions")
 
     # Filter high/critical severity
@@ -73,7 +79,7 @@ def generate_alerts(base_dir):
 
     alerts_dir = base_dir / "reports" / "alerts"
     alerts_dir.mkdir(parents=True, exist_ok=True)
-    today = today_str()
+    today = now.astimezone().strftime("%Y-%m-%d")
 
     data_sources = {}
     for m in mentions:
@@ -87,6 +93,7 @@ def generate_alerts(base_dir):
     report_lines.append(f"**日期**: {today}")
     report_lines.append(f"**运行时间**: {datetime.now().strftime('%H:%M UTC')}")
     report_lines.append(f"**采集总数**: {len(mentions)} 条提及")
+    report_lines.append(f"**巡检窗口**: 最近 {days} 天")
     report_lines.append(f"**数据源**: {', '.join(f'{k}: {v}' for k, v in data_sources.items())}")
     report_lines.append(f"**巡检结论**: {'发现 ' + str(total_alert_count) + ' 条告警' if total_alert_count > 0 else '无高优先级异常'}\n")
 
@@ -154,9 +161,16 @@ def generate_alerts(base_dir):
         "high": len(high_alerts),
         "medium": len(medium_alerts),
         "report_path": str(out_path),
+        "window_days": days,
+        "window_quality": window_quality,
     }
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Generate a windowed Lumos risk alert.")
+    parser.add_argument("--days", type=int, default=1)
+    args = parser.parse_args()
+    if args.days < 1:
+        parser.error("--days must be at least 1")
     base_dir = setup_base_dir()
-    result = generate_alerts(base_dir)
+    result = generate_alerts(base_dir, days=args.days)

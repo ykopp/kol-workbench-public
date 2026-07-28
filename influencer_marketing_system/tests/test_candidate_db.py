@@ -45,6 +45,24 @@ def test_status_history_records_transition_notes(tmp_path):
     ]
 
 
+def test_status_transition_does_not_overwrite_campaign_notes(tmp_path):
+    db = CandidateDB(db_path=tmp_path / "candidates.db")
+    db.upsert(_candidate(notes="Do not contact before legal approval"))
+
+    assert db.update_status("creator_1", "contacted", "sent first DM") is True
+
+    assert db.get("creator_1")["notes"] == "Do not contact before legal approval"
+    assert db.history("creator_1")[0]["notes"] == "sent first DM"
+
+
+def test_unknown_statuses_are_normalized_and_invalid_transitions_fail(tmp_path):
+    db = CandidateDB(db_path=tmp_path / "candidates.db")
+    db.upsert(_candidate(outreach_status="legacy_unknown"))
+
+    assert db.get("creator_1")["outreach_status"] == "candidate"
+    assert db.update_status("creator_1", "not_a_real_status") is False
+
+
 def test_upsert_preserves_user_operational_fields(tmp_path):
     db = CandidateDB(db_path=tmp_path / "candidates.db")
     db.upsert(_candidate())
@@ -65,6 +83,36 @@ def test_upsert_preserves_user_operational_fields(tmp_path):
     assert updated["outreach_status"] == "contacted"
     assert updated["campaign_objective"] == conn_candidate["campaign_objective"]
     assert updated["next_action"] == conn_candidate["next_action"]
+
+
+def test_upsert_refreshes_identity_and_decodes_structured_fields(tmp_path):
+    db = CandidateDB(db_path=tmp_path / "candidates.db")
+    db.upsert(
+        _candidate(
+            name="Old Name",
+            profile_url="https://www.youtube.com/@old",
+            objective_scores={"awareness": 72},
+            evidence_links=["https://www.youtube.com/watch?v=evidence"],
+            score_detail={"performance_status": "known"},
+        )
+    )
+    db.upsert(
+        _candidate(
+            name="Corrected Name",
+            profile_url="https://www.youtube.com/@corrected",
+            objective_scores={"awareness": 88},
+            evidence_links=["https://www.youtube.com/watch?v=new"],
+            score_detail={"performance_status": "known_recent"},
+        )
+    )
+
+    row = db.get("creator_1")
+    assert row["name"] == "Corrected Name"
+    assert row["profile_url"] == "https://www.youtube.com/@corrected"
+    assert row["objective_scores"] == {"awareness": 88}
+    assert row["evidence_links"] == ["https://www.youtube.com/watch?v=new"]
+    assert row["score_detail"] == {"performance_status": "known_recent"}
+    assert db.query(limit=1)[0]["objective_scores"] == {"awareness": 88}
 
 
 def test_update_operations_updates_only_allowed_campaign_fields(tmp_path):
@@ -162,4 +210,6 @@ def test_candidate_db_migrates_legacy_status_history_without_notes(tmp_path):
     db.upsert(_candidate())
     assert db.update_status("creator_1", "contacted", "migrated table note") is True
 
-    assert db.history("creator_1")[0]["notes"] == "migrated table note"
+    history = db.history("creator_1")[0]
+    assert history["notes"] == "migrated table note"
+    assert history["changed_at"]

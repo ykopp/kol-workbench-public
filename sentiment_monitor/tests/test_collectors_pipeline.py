@@ -39,11 +39,13 @@ class CollectorPipelineTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", [
             "run_pipeline.py", "weekly", "--days", "12", "--web-source", "file",
             "--search-results-file", str(results_file), "--base-dir", str(self.base_dir),
-        ]), mock.patch.object(run_pipeline, "run_weekly") as weekly:
+        ]), mock.patch.object(run_pipeline, "make_run_id", return_value="cli-run"), \
+             mock.patch.object(run_pipeline, "run_weekly") as weekly:
             run_pipeline.main()
 
         weekly.assert_called_once_with(
-            self.base_dir.resolve(), days=12, web_source="file", search_results_file=str(results_file)
+            self.base_dir.resolve(), days=12, web_source="file",
+            search_results_file=str(results_file), run_id="cli-run"
         )
 
     def test_run_persist_passes_base_dir_to_all_persistence_calls(self):
@@ -146,6 +148,48 @@ class CollectorPipelineTests(unittest.TestCase):
             self.assertEqual(collect_youtube.search_videos("test-key", "Lumos helmet"), [])
         get.assert_called_once()
 
+    def test_youtube_mention_preserves_public_channel_identity_for_kol_review(self):
+        video = {
+            "id": {"videoId": "video-1"},
+            "snippet": {
+                "title": "Lumos helmet review",
+                "description": "A public review",
+                "publishedAt": "2026-07-20T10:00:00Z",
+                "channelId": "UC_PUBLIC_123",
+                "channelTitle": "Public Cycling Reviewer",
+            },
+        }
+
+        mention = collect_youtube.extract_mention(video, "Lumos review", "run-1", self.base_dir)
+
+        self.assertEqual(mention["author_name"], "Public Cycling Reviewer")
+        self.assertEqual(mention["author_id"], "UC_PUBLIC_123")
+        self.assertEqual(
+            mention["author_profile_url"],
+            "https://www.youtube.com/channel/UC_PUBLIC_123",
+        )
+
+    def test_web_import_preserves_explicit_public_author_identity(self):
+        output = collect_web_mentions.save_web_results(
+            self.base_dir,
+            [{
+                "url": "https://www.youtube.com/watch?v=public-evidence",
+                "title": "Lumos review",
+                "snippet": "Public creator review",
+                "platform": "youtube",
+                "author": "Review Channel",
+                "channel_url": "https://www.youtube.com/@reviewchannel",
+            }],
+            run_id="web-author",
+        )
+
+        mention = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(mention["author_name"], "Review Channel")
+        self.assertEqual(
+            mention["author_profile_url"],
+            "https://www.youtube.com/@reviewchannel",
+        )
+
     def test_reddit_empty_and_failed_are_not_reported_as_success(self):
         with mock.patch.object(collect_reddit, "collect_arctic_shift", return_value=[]), \
              mock.patch.object(collect_reddit, "collect_unauthenticated", return_value=[]):
@@ -179,6 +223,48 @@ class CollectorPipelineTests(unittest.TestCase):
         self.assertEqual(status["status"], "success")
         self.assertEqual(status["fresh_count"], 1)
         self.assertEqual(status["attempts"][0]["method"], "arctic_shift")
+
+    def test_reddit_partial_primary_preserves_error_status(self):
+        mention = {"source_url": "https://reddit.test/1", "content_hash": "partial"}
+
+        def partial_result(*args, **kwargs):
+            collect_reddit._COLLECTION_DIAGNOSTICS["arctic_errors"].append("one endpoint timed out")
+            return [mention]
+
+        with mock.patch.object(collect_reddit, "collect_arctic_shift", side_effect=partial_result), \
+             mock.patch.object(collect_reddit, "collect_unauthenticated") as fallback:
+            self.assertEqual(collect_reddit.collect(self.base_dir, run_id="partial-run"), [mention])
+
+        status = collect_reddit.get_last_collection_status()
+        self.assertEqual(status["status"], "partial")
+        self.assertIn("timed out", status["error"])
+        fallback.assert_not_called()
+
+    def test_youtube_api_error_is_failed_not_empty(self):
+        response = mock.Mock(status_code=403)
+        with mock.patch.dict(os.environ, {"YOUTUBE_API_KEY": "configured"}, clear=False), \
+             mock.patch.object(collect_youtube, "SEARCH_QUERIES", ["Lumos helmet"]), \
+             mock.patch.object(collect_youtube, "check_youtube_reachable", return_value=True), \
+             mock.patch.object(collect_youtube.requests, "get", return_value=response):
+            self.assertEqual(collect_youtube.collect(self.base_dir, run_id="youtube-error"), [])
+
+        status = collect_youtube.get_last_collection_status()
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("quota", status["error"].lower())
+
+    def test_invalid_web_import_is_failed_not_empty(self):
+        source = self.base_dir / "invalid.json"
+        source.write_text("{not-json", encoding="utf-8")
+
+        self.assertEqual(
+            collect_web_mentions.collect(
+                self.base_dir, mode="file", search_results_file=source, run_id="bad-import"
+            ),
+            [],
+        )
+        status = collect_web_mentions.get_last_collection_status()
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("invalid.json", status["error"])
 
     def test_web_file_import_and_last30days_json_evidence_are_explicit(self):
         results_file = self.base_dir / "results.json"

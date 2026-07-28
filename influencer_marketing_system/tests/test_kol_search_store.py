@@ -146,6 +146,21 @@ def test_kol_records_round_trip_as_tsv_with_list_fields(tmp_path):
     assert loaded[0]["needs_review"] is True
 
 
+def test_source_query_with_commas_round_trips_as_one_list_value(tmp_path):
+    path = tmp_path / "discovery.tsv"
+    source_query = (
+        "team_quick_search:market=North America;"
+        "topic=smart bike helmet, urban cycling, e-bike safety;targeting=none"
+    )
+
+    write_kol_records(
+        path,
+        [{"creator_id": "creator_1", "platform": "youtube", "source_query": [source_query]}],
+    )
+
+    assert read_kol_records(path)[0]["source_query"] == [source_query]
+
+
 class FakeResponse:
     def __init__(self, status_code, url):
         self.status_code = status_code
