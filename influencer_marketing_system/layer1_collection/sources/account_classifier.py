@@ -130,9 +130,53 @@ _IBD_NAME_PATTERN = re.compile(
     flags=re.I,
 )
 
+_BUSINESS_NAME_PATTERN = re.compile(
+    r"(?:^|\b)(?:shop|store|outlet|showroom|official)\s*$",
+    flags=re.I,
+)
+
+_ORGANIZATION_NAME_PATTERN = re.compile(
+    r"(?:^|\b)(?:foundation|association|federation|nonprofit|non-profit)\s*$",
+    flags=re.I,
+)
+
+_NON_PERSON_NAME_WORDS = {
+    "adventures",
+    "association",
+    "bike",
+    "bikes",
+    "biking",
+    "club",
+    "company",
+    "cycles",
+    "cycling",
+    "experts",
+    "family",
+    "federation",
+    "foundation",
+    "gear",
+    "helmets",
+    "media",
+    "official",
+    "shop",
+    "store",
+    "team",
+    "the",
+    "wheels",
+}
+
 
 def _matches(text: str, phrases: Iterable[str]) -> list[str]:
     return [phrase for phrase in phrases if phrase in text]
+
+
+def _looks_like_person_name(name: str) -> bool:
+    words = re.findall(r"[A-Za-z][A-Za-z'\-]+", name.strip())
+    if not 2 <= len(words) <= 4:
+        return False
+    if any(word.casefold() in _NON_PERSON_NAME_WORDS for word in words):
+        return False
+    return all(word[0].isupper() for word in words)
 
 
 def classify_account(
@@ -141,6 +185,7 @@ def classify_account(
     handle: str = "",
     evidence_text: str = "",
     known_brand_or_official: bool = False,
+    allow_person_name: bool = False,
 ) -> AccountClassification:
     """Classify an account conservatively from public name and evidence text."""
     identity = f"{name} {handle}".strip().lower()
@@ -177,10 +222,22 @@ def classify_account(
     if re.search(r"official(?:$|[._-])", handle.lower().lstrip("@")):
         scores["brand"] += 5
         signals["brand"].append("official handle marker")
+    if _BUSINESS_NAME_PATTERN.search(name.strip()):
+        scores["brand"] += 5
+        signals["brand"].append("business-style shop/store name")
+    if _ORGANIZATION_NAME_PATTERN.search(name.strip()):
+        scores["organization"] += 5
+        signals["organization"].append("organization-style account name")
+    if allow_person_name and _looks_like_person_name(name):
+        scores["creator"] += 3
+        signals["creator"].append("person-style public display name")
 
     if re.search(r"\b(review|reviewed|test|tested|unboxing|how to|tutorial)\b", text):
-        scores["creator"] += 1
+        scores["creator"] += 3
         signals["creator"].append("creator-style content")
+    if not signals["creator"] and re.search(r"\bcreator\b", text):
+        scores["creator"] += 3
+        signals["creator"].append("explicit creator identity")
     if re.search(
         r"\b(?:hi[, ]+)?i(?:['\u2019]m| am| make| review| test| put| share)\b|"
         r"\bjoin me\b|\bmy (?:channel|passion)\b",

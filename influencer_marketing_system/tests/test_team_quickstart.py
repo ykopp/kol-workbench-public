@@ -10,6 +10,7 @@ from influencer_marketing_system.scripts.team_quickstart import (
     build_team_search_queries,
     run_team_quick_search,
 )
+from influencer_marketing_system.scripts import team_quickstart as team_quickstart_module
 from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
     InstagramFreeEnrichmentSource,
 )
@@ -104,6 +105,20 @@ def test_youtube_query_builder_uses_native_search_terms_and_market():
     assert any("cargo bike" in query for query in queries)
     assert any("family cycling" in query for query in queries)
     assert any("North America USA Canada" in query for query in queries)
+
+
+def test_family_riding_queries_keep_user_topic_and_add_cycling_aliases():
+    queries = build_team_search_queries(
+        "youtube",
+        "United States",
+        "family riding",
+        max_queries=4,
+        targeting={"creator_types": ["reviewer", "commuter", "athlete"]},
+    )
+
+    assert "family riding" in queries[0]
+    assert any("family biking" in query for query in queries)
+    assert any("family cycling" in query for query in queries)
 
 
 def test_offline_simulation_generates_downloadable_shortlist_without_persisting(tmp_path, monkeypatch):
@@ -303,6 +318,83 @@ def test_live_instagram_enrichment_moves_newly_identified_ibd_to_excluded(
     assert diagnostics["diagnostics"]["instagram_public_metadata"][
         "newly_excluded_non_kol_count"
     ] == 1
+
+
+def test_unknown_identity_is_kept_out_of_primary_kol_shortlist(tmp_path):
+    result = run_team_quick_search(
+        platform="instagram",
+        market="United States",
+        topic="family riding",
+        max_results=5,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        search_results=[
+            {
+                "title": "Weekend Wheels family riding",
+                "snippet": "Photos and updates about riding together.",
+                "url": "https://www.instagram.com/weekendwheels/",
+            }
+        ],
+    )
+
+    assert result.rows == []
+    assert [row["handle"] for row in result.review_rows] == ["weekendwheels"]
+    assert result.review_rows[0]["account_type"] == "unknown"
+    assert result.review_rows[0]["kol_eligibility"] == "needs_review"
+    with Path(result.csv_path).open("r", encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.DictReader(stream)) == []
+
+
+def test_youtube_timeout_uses_free_public_web_fallback(tmp_path, monkeypatch):
+    def timeout_search(self, query, max_results):
+        raise TimeoutError("YouTube search timed out after 12 seconds")
+
+    monkeypatch.setattr(YouTubeDataSource, "search", timeout_search)
+    monkeypatch.setattr(
+        team_quickstart_module,
+        "_youtube_public_web_fallback",
+        lambda query, **kwargs: [
+            {
+                "title": "Family Cycling Lab - YouTube",
+                "snippet": "Independent cycling creator with family biking reviews.",
+                "url": "https://www.youtube.com/@familycyclinglab",
+                "creator_url": "https://www.youtube.com/@familycyclinglab",
+                "creator": "Family Cycling Lab",
+                "creator_handle": "@familycyclinglab",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        YouTubeDataSource,
+        "fetch_public_channel_metadata",
+        lambda self, profile_url: {
+            "name": "Family Cycling Lab",
+            "description": "Independent cycling creator with family biking reviews.",
+            "followers": 12000,
+            "creator_handle": "@familycyclinglab",
+            "creator_url": profile_url,
+        },
+    )
+
+    result = run_team_quick_search(
+        platform="youtube",
+        market="United States",
+        topic="family riding",
+        max_results=1,
+        max_queries=1,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+    )
+
+    assert [row["handle"] for row in result.rows] == ["familycyclinglab"]
+    assert result.rows[0]["evidence_type"] == "profile_only"
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    query_diagnostic = diagnostics["diagnostics"]["query_diagnostics"][0]
+    assert query_diagnostic["status"] == "fallback_ok"
+    assert query_diagnostic["source"] == "youtube_public_web_fallback"
 
 
 def test_quick_search_filters_ibd_and_media_but_keeps_auditable_classification(tmp_path):
@@ -563,10 +655,14 @@ def test_successful_live_search_is_cached_and_reused(tmp_path, monkeypatch):
             name="Cached Creator",
             handle="cachedcreator",
             platform="tiktok",
-            profile_url="https://www.tiktok.com/@cachedcreator",
-            market="Global",
-            confidence=0.7,
-        )
+                profile_url="https://www.tiktok.com/@cachedcreator",
+                market="Global",
+                confidence=0.7,
+                account_type="creator",
+                account_type_confidence=0.82,
+                account_type_reason="explicit creator identity",
+                kol_eligibility="eligible",
+            )
         self.last_evidence_links = {
             profile.creator_id: ["https://www.tiktok.com/@cachedcreator/video/123"]
         }

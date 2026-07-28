@@ -46,14 +46,29 @@ SUPPORTED_PUBLIC_WEB_PLATFORMS = {
     "tiktok": "tiktok.com",
 }
 
+PUBLIC_SEARCH_DOMAINS = {
+    **SUPPORTED_PUBLIC_WEB_PLATFORMS,
+    "youtube": "youtube.com",
+}
+
 
 def is_requested_platform_url(url: str, platform: str) -> bool:
     """Return whether a URL belongs to the requested social platform."""
-    domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.lower())
+    domain = PUBLIC_SEARCH_DOMAINS.get(platform.lower())
     if not domain:
         return False
     hostname = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
     return hostname == domain or hostname.endswith(f".{domain}")
+
+
+def is_social_content_url(url: str, platform: str) -> bool:
+    """Return whether a social URL points to a concrete post or video."""
+    path = urllib.parse.urlparse(str(url or "")).path.lower()
+    if platform == "instagram":
+        return any(marker in path for marker in ("/p/", "/reel/", "/reels/", "/tv/"))
+    if platform == "tiktok":
+        return "/video/" in path
+    return False
 
 
 DEFAULT_CATEGORY_TERMS = (
@@ -411,6 +426,13 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             )
             profile.source = "live_web_search"
             profile.confidence = 0.62 if profile.profile_url else min(profile.confidence, 0.58)
+            if (
+                platform in {"instagram", "tiktok"}
+                and market
+                and market.casefold() != "global"
+                and not any(is_social_content_url(row.evidence_url, platform) for row in rows)
+            ):
+                profile.market = f"{market} / Needs Review"
             if profile.bio:
                 profile.bio = f"{profile.bio} | discovery: public web search"
             else:
@@ -487,6 +509,13 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 )
                 profile.source = source_label
                 profile.confidence = max(profile.confidence, 0.60 if profile.profile_url else profile.confidence)
+                if (
+                    platform in {"instagram", "tiktok"}
+                    and market
+                    and market.casefold() != "global"
+                    and not any(is_social_content_url(row.evidence_url, platform) for row in rows)
+                ):
+                    profile.market = f"{market} / Needs Review"
                 if profile.kol_eligibility == "excluded":
                     self.last_excluded_profiles.append(profile)
                 else:
@@ -496,7 +525,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
 
     def _matches_relevance_terms(self, result: dict[str, str], terms: list[str]) -> bool:
         """Require topic evidence in the result itself, not only in its search query."""
-        text = f"{result.get('title', '')} {result.get('snippet', '')} {result.get('url', '')}".lower()
+        text = f"{result.get('title', '')} {result.get('snippet', '')}".lower()
         for term in terms:
             normalized = re.sub(r"\s+", " ", str(term or "").strip().lower())
             if normalized and normalized in text:
@@ -506,8 +535,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 for token in re.findall(r"[a-z0-9]+", normalized)
                 if len(token) >= 4 and token not in {"review", "creator", "best", "with"}
             ]
-            matched_tokens = sum(1 for token in tokens if token in text)
-            if tokens and matched_tokens >= min(2, len(tokens)):
+            if tokens and all(token in text for token in tokens):
                 return True
         return False
 
@@ -523,7 +551,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         except Exception:
             return []
         rows: list[dict[str, str]] = []
-        if platform.lower() not in SUPPORTED_PUBLIC_WEB_PLATFORMS:
+        if platform.lower() not in PUBLIC_SEARCH_DOMAINS:
             return []
         try:
             try:

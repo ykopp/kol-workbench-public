@@ -70,6 +70,36 @@ def test_account_classifier_requires_commerce_evidence_for_bike_shop_metaphor():
     assert (person_led.account_type, person_led.kol_eligibility) == ("creator", "eligible")
 
 
+def test_account_classifier_excludes_shop_style_business_name():
+    business = classify_account(
+        name="The Riding Family Shop",
+        handle="the_riding_family",
+        evidence_text=(
+            "566 Followers, 1,337 Following, 144 Posts - See Instagram photos and "
+            "videos from The Riding Family Shop (@the_riding_family)"
+        ),
+    )
+
+    assert (business.account_type, business.kol_eligibility) == ("brand", "excluded")
+
+
+def test_account_classifier_accepts_person_name_but_not_topic_business_name():
+    person = classify_account(
+        name="Arleigh Greenwald",
+        handle="hiarleigh",
+        evidence_text="Instagram photos and videos about family biking.",
+        allow_person_name=True,
+    )
+    business = classify_account(
+        name="TST Wheels",
+        handle="tstebike",
+        evidence_text="Instagram photos and videos about family biking.",
+    )
+
+    assert (person.account_type, person.kol_eligibility) == ("creator", "eligible")
+    assert business.account_type != "creator"
+
+
 def test_skill_discovery_extracts_instagram_handles_and_excludes_official_accounts(tmp_path):
     kol_pr = tmp_path / "KOL_PR"
     kol_pr.mkdir()
@@ -250,7 +280,7 @@ def test_live_web_discovery_imports_search_result_rows(tmp_path):
 
     assert [p.handle for p in profiles] == ["citycommuterdaily"]
     assert profiles[0].source == "search_results_file"
-    assert profiles[0].market == "North America"
+    assert profiles[0].market == "North America / Needs Review"
 
 
 def test_live_web_discovery_filters_results_by_page_evidence_not_query_text(tmp_path):
@@ -288,6 +318,26 @@ def test_live_web_discovery_filters_results_by_page_evidence_not_query_text(tmp_
     assert profiles[0].market == "North America"
 
 
+def test_live_web_relevance_does_not_use_profile_url_tokens(tmp_path):
+    source = LiveWebKOLDiscoverySource(
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path)
+    )
+
+    profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "Weekend updates",
+                "snippet": "Photos, stories and daily life.",
+                "url": "https://www.instagram.com/familyriding/",
+            }
+        ],
+        platform="instagram",
+        relevance_terms=["family riding"],
+    )
+
+    assert profiles == []
+
+
 def test_live_web_target_market_remains_needs_review_without_page_evidence(tmp_path):
     kol_pr = tmp_path / "KOL_PR"
     kol_pr.mkdir()
@@ -308,6 +358,26 @@ def test_live_web_target_market_remains_needs_review_without_page_evidence(tmp_p
     )
 
     assert profiles[0].market == "North America / Needs Review"
+
+
+def test_social_profile_only_market_stays_needs_review_even_when_serp_mentions_region(tmp_path):
+    source = LiveWebKOLDiscoverySource(
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path)
+    )
+    profiles = source.discover_profiles_from_results(
+        [
+            {
+                "title": "Shannon Johnson family biking in North America",
+                "snippet": "United States family cycling profile.",
+                "url": "https://www.instagram.com/johnsonfamilybiking/",
+            }
+        ],
+        platform="instagram",
+        market="United States",
+        relevance_terms=["family biking"],
+    )
+
+    assert profiles[0].market == "United States / Needs Review"
 
     canada_profiles = source.discover_profiles_from_results(
         [

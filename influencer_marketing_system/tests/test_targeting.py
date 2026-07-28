@@ -89,7 +89,8 @@ def test_targeting_hints_change_search_query_without_replacing_product_topic():
         },
     )
 
-    assert all("smart bike helmet" in query for query in queries)
+    assert "smart bike helmet" in queries[0]
+    assert any("smart cycling helmet" in query for query in queries)
     assert any("product reviewer" in query for query in queries)
     assert any("urban commuting" in query for query in queries)
     assert any("Spanish language creator" in query for query in queries)

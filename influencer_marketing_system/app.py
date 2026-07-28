@@ -2952,7 +2952,11 @@ def render_find_kols():
             run_record = load_search_run(str(result.get("run_id") or ""))
             completion = search_run_ui_state(run_record)
             candidate_count = len(result.get("rows", []))
-            status.write(f"Found {candidate_count} review candidates.")
+            identity_review_count = len(result.get("review_rows", []))
+            status.write(
+                f"Found {candidate_count} confirmed KOL(s) and "
+                f"{identity_review_count} unconfirmed profile(s)."
+            )
             progress.progress(100, text=str(completion["progress_text"]))
             status.update(
                 label=str(completion["label"]),
@@ -2972,11 +2976,11 @@ def render_find_kols():
         st.error(f"This search run failed: {run_record.get('error') or 'source unavailable'}")
 
     rows = result.get("rows", [])
+    review_rows = result.get("review_rows", [])
     excluded_rows = result.get("excluded_rows", [])
     is_demo = result.get("source_mode") == "offline_simulation"
     evidence_count = sum(1 for row in rows if row.get("evidence_type") == "content")
     confirmed_creators = sum(1 for row in rows if row.get("account_type") == "creator")
-    needs_review = sum(1 for row in rows if row.get("kol_eligibility") == "needs_review")
     targeting = result.get("targeting") or {}
     targeting_active = any(
         bool(targeting.get(field))
@@ -2992,10 +2996,9 @@ def render_find_kols():
     target_matches = sum(
         1 for row in rows if row.get("target_match_status") in {"matched", "partial_match"}
     )
-    evidence_complete = sum(1 for row in rows if row.get("target_match_status") == "matched")
     mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
     cards = [
-        ("KOL Candidates", str(len(rows)), "Creator or manual-review profiles"),
+        ("Confirmed KOLs", str(len(rows)), "Individual creator evidence found"),
         (
             "Target Fit" if targeting_active else "Confirmed Creators",
             str(target_matches if targeting_active else confirmed_creators),
@@ -3003,13 +3006,7 @@ def render_find_kols():
             if targeting_active
             else "Public creator evidence found",
         ),
-        (
-            "Evidence Complete" if targeting_active else "Needs Review",
-            str(evidence_complete if targeting_active else needs_review),
-            "All selected target fields verified"
-            if targeting_active
-            else "Individual identity not yet confirmed",
-        ),
+        ("Identity Review", str(len(review_rows)), "Profiles kept outside the KOL shortlist"),
         ("Filtered Non-KOL", str(len(excluded_rows)), "IBD, brand, media or organization"),
     ]
     metric_grid(cards)
@@ -3030,10 +3027,20 @@ def render_find_kols():
             )
             if constraints:
                 st.caption("Active constraints: " + " | ".join(constraints))
+            if review_rows:
+                st.caption(
+                    f"{len(review_rows)} profile(s) remain in identity review because "
+                    "public evidence does not confirm an individual creator."
+                )
             if excluded_rows:
-                st.caption(f"{len(excluded_rows)} non-KOL or ineligible account(s) were filtered separately below.")
+                st.caption(
+                    f"{len(excluded_rows)} non-KOL or ineligible account(s) were filtered separately below."
+                )
         else:
-            st.warning("No candidates found. Broaden the topics or retry after the public search limit resets.")
+            st.warning(
+                "No confirmed KOLs found. Review the unconfirmed profiles below, "
+                "broaden the topics, or retry after the public search limit resets."
+            )
     elif not is_demo:
         st.info("The primary shortlist excludes classified IBD, brand, media and organization accounts.")
     if targeting_active:
@@ -3099,6 +3106,40 @@ def render_find_kols():
                 mime=mime,
                 disabled=not bool(payload),
                 width="stretch",
+            )
+
+    if review_rows:
+        with st.expander(
+            f"Unconfirmed profiles requiring identity review ({len(review_rows)})",
+            expanded=not bool(rows),
+        ):
+            st.caption(
+                "These profiles matched the topic but lack enough public evidence to confirm "
+                "that they are individual creators. They are not included in the KOL export."
+            )
+            review_frame = pd.DataFrame(review_rows)
+            review_columns = [
+                "name",
+                "handle",
+                "account_type",
+                "account_type_reason",
+                "profile_url",
+                "evidence_url",
+                "evidence_type",
+                "followers",
+                "target_match_status",
+                "target_match_reasons",
+            ]
+            st.dataframe(
+                review_frame[
+                    [column for column in review_columns if column in review_frame.columns]
+                ],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "profile_url": st.column_config.LinkColumn("Profile", display_text="Open"),
+                    "evidence_url": st.column_config.LinkColumn("Evidence", display_text="Open"),
+                },
             )
 
     if excluded_rows:
