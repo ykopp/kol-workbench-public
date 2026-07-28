@@ -11,7 +11,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,6 +46,27 @@ from influencer_marketing_system.shared.utils import extract_handle, normalize_u
 DEFAULT_DATA_ROOT = _ROOT / "influencer_marketing_system" / "data"
 DEFAULT_TOPIC = "smart bike helmet, urban cycling, e-bike safety"
 DEFAULT_SEARCH_TIME_BUDGET_SEC = 45.0
+TOPIC_ALIASES = {
+    "family riding": (
+        "family biking",
+        "family cycling",
+        "cycling with kids",
+        "biking with kids",
+    ),
+    "urban cycling": (
+        "bike commuting",
+        "bicycle commuting",
+        "city cycling",
+    ),
+    "e-bike safety": (
+        "ebike safety",
+        "electric bike safety",
+    ),
+    "smart bike helmet": (
+        "smart cycling helmet",
+        "connected bike helmet",
+    ),
+}
 SHORTLIST_FIELDS = (
     "creator_id",
     "name",
@@ -79,6 +100,7 @@ SHORTLIST_FIELDS = (
 @dataclass
 class TeamQuickSearchResult:
     rows: list[dict[str, Any]]
+    review_rows: list[dict[str, Any]]
     excluded_rows: list[dict[str, Any]]
     csv_path: str
     tsv_path: str
@@ -109,6 +131,25 @@ def parse_topic_terms(topic: str) -> list[str]:
     return (terms or ["smart bike helmet"])[:5]
 
 
+def expand_topic_terms(topic: str) -> list[str]:
+    """Expand a few high-value category phrases without inventing new topics."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for term in parse_topic_terms(topic):
+        for candidate in (term, *TOPIC_ALIASES.get(term.casefold(), ())):
+            normalized = re.sub(r"\s+", " ", candidate).strip()
+            key = normalized.casefold()
+            if normalized and key not in seen:
+                seen.add(key)
+                expanded.append(normalized)
+    return expanded[:12]
+
+
+def _topic_query_expressions(topic: str) -> list[str]:
+    """Build direct phrase queries because native social search ignores Boolean OR."""
+    return [f'"{term}"' for term in expand_topic_terms(topic)]
+
+
 def build_team_search_queries(
     platform: str,
     market: str,
@@ -118,7 +159,7 @@ def build_team_search_queries(
 ) -> list[str]:
     """Build only topic and market queries, omitting unrelated default pools."""
     platform = platform.strip().lower()
-    terms = parse_topic_terms(topic)
+    term_queries = _topic_query_expressions(topic)
     criteria = (
         targeting
         if isinstance(targeting, TargetingCriteria)
@@ -127,8 +168,23 @@ def build_team_search_queries(
     hints = targeting_query_hints(criteria)
     market_term = (market or "Global").strip()
 
-    def with_hint(query: str, index: int) -> str:
-        return f'{query} "{hints[index % len(hints)]}"' if hints else query
+    def role_hint(index: int, default: str = "creator") -> str:
+        hint_index = max(0, index - 1)
+        return hints[hint_index % len(hints)] if hints else default
+
+    def primary_pairs(default: str = "creator") -> list[tuple[str, str]]:
+        if not hints:
+            return [(term, default) for term in term_queries]
+        pairs = [(term_queries[0], hints[0])]
+        if len(term_queries) > 1:
+            pairs.append((term_queries[1], hints[0]))
+        for index, hint in enumerate(hints[1:], start=1):
+            pairs.append((term_queries[min(index, len(term_queries) - 1)], hint))
+        pairs.extend(
+            (term, role_hint(index, default))
+            for index, term in enumerate(term_queries)
+        )
+        return list(dict.fromkeys(pairs))
 
     if platform == "youtube":
         market_hints = {
@@ -141,12 +197,17 @@ def build_team_search_queries(
         }
         market_query = market_hints.get(market_term.lower(), market_term)
         query_groups = [
-            [f"{term} {market_query} creator" for term in terms],
-            [f"{term} review" for term in terms],
-            [f"{term} YouTube creator" for term in terms],
+            [
+                f"{term} {market_query} {role}"
+                for term, role in primary_pairs()
+            ],
+            [
+                f"{term} review {role_hint(index, 'reviewer')}"
+                for index, term in enumerate(term_queries)
+            ],
+            [f"{term} YouTube creator" for term in term_queries],
         ]
         queries = [query for group in query_groups for query in group]
-        queries = [with_hint(query, index) for index, query in enumerate(queries)]
         return queries[: max(1, min(int(max_queries), 12))]
 
     domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
@@ -162,14 +223,24 @@ def build_team_search_queries(
         "global": '"creator"',
     }
     market_query = market_hints.get(market_term.lower(), f'"{market_term}"')
+    primary_queries = [
+        (
+            f"site:{domain} {term} {market_query} {role}"
+            if index == 0
+            else f"site:{domain} {term} {role}"
+        )
+        for index, (term, role) in enumerate(primary_pairs())
+    ]
     query_groups = [
-        [f'site:{domain} "{term}" {market_query}' for term in terms],
-        [f'site:{domain} "{term}" creator' for term in terms],
-        [f'site:{domain} "{term}" review' for term in terms],
-        [f'site:{domain}/{path} "{term}"' for term in terms],
+        primary_queries,
+        [
+            f"site:{domain} {term} {role_hint(index)}"
+            for index, term in enumerate(term_queries)
+        ],
+        [f"site:{domain} {term} review" for term in term_queries],
+        [f"site:{domain}/{path} {term} creator" for term in term_queries],
     ]
     queries = [query for group in query_groups for query in group]
-    queries = [with_hint(query, index) for index, query in enumerate(queries)]
     return queries[: max(1, min(int(max_queries), 12))]
 
 
@@ -216,7 +287,7 @@ def _matches_topic_evidence(result: dict[str, Any], terms: list[str]) -> bool:
             for token in re.findall(r"[a-z0-9]+", normalized)
             if len(token) >= 4 and token not in {"review", "creator", "best", "with"}
         ]
-        if tokens and sum(token in text for token in tokens) >= min(2, len(tokens)):
+        if tokens and all(token in text for token in tokens):
             return True
     return False
 
@@ -264,6 +335,7 @@ def _enrich_youtube_channel_evidence(
             continue
         enriched_count += 1
         for result in matching_results:
+            result["creator"] = metadata.get("name") or result.get("creator", "")
             result["channel_description"] = metadata.get("description", "")
             result["followers"] = metadata.get("followers")
             result["creator_handle"] = metadata.get("creator_handle") or result.get("creator_handle", "")
@@ -271,6 +343,48 @@ def _enrich_youtube_channel_evidence(
             if _is_youtube_profile_url(str(canonical_url or "")):
                 result["creator_url"] = canonical_url
     return enriched_count
+
+
+def _youtube_public_web_fallback(
+    query: str,
+    *,
+    max_results: int,
+    timeout_sec: float,
+) -> list[dict[str, Any]]:
+    """Find public YouTube channel pages when native video search is unavailable."""
+    source = LiveWebKOLDiscoverySource(timeout_sec=max(1, int(timeout_sec)))
+    source._query_timeout_sec = max(1.0, float(timeout_sec))
+    web_query = f"site:youtube.com/@ {query}"
+    rows = source._search_with_ddgs(
+        web_query,
+        platform="youtube",
+        max_results=max_results,
+    )
+    if not rows:
+        try:
+            search_html = source.fetcher(web_query)
+        except (OSError, TimeoutError):
+            return []
+        rows = source._parse_search_html(search_html, platform="youtube")
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        profile_url = normalize_url(str(row.get("url", "")))
+        if not _is_youtube_profile_url(profile_url):
+            continue
+        title = re.sub(r"\s*[-|]\s*YouTube\s*$", "", str(row.get("title", "")), flags=re.I)
+        results.append(
+            {
+                "title": str(row.get("title", "")),
+                "snippet": str(row.get("snippet", "")),
+                "url": profile_url,
+                "creator_url": profile_url,
+                "creator": title,
+                "creator_handle": extract_handle(profile_url, "youtube"),
+                "discovery_source": "youtube_public_web_fallback",
+            }
+        )
+    return results[:max_results]
 
 
 def _youtube_profiles_from_results(
@@ -288,9 +402,9 @@ def _youtube_profiles_from_results(
     for result in results:
         if not _matches_topic_evidence(result, relevance_terms):
             continue
-        video_url = normalize_url(str(result.get("url", "")))
+        evidence_url = normalize_url(str(result.get("url", "")))
         creator_url = normalize_url(str(result.get("creator_url", "")))
-        if not video_url or not _is_youtube_profile_url(creator_url):
+        if not evidence_url or not _is_youtube_profile_url(creator_url):
             continue
         handle = extract_handle(creator_url, "youtube") or str(result.get("creator_handle", "")).lstrip("@")
         evidence = parser._evidence_from_text(
@@ -301,7 +415,7 @@ def _youtube_profiles_from_results(
             platform="youtube",
             source_file=source_label,
             title=str(result.get("title", "")),
-            evidence_url=video_url,
+            evidence_url=evidence_url,
             creator_name=str(result.get("creator", "")),
             handle=handle,
             relationship_type="youtube_search",
@@ -353,95 +467,182 @@ def _discover_youtube_profiles(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[CreatorProfile], list[CreatorProfile], dict[str, list[str]], dict[str, Any]]:
     """Run bounded, API-free YouTube searches and retain per-query diagnostics."""
-    source = YouTubeDataSource(search_timeout_sec=10, channel_metadata_timeout_sec=6)
+    source = YouTubeDataSource(search_timeout_sec=12, channel_metadata_timeout_sec=6)
     all_results: list[dict[str, Any]] = []
     query_diagnostics: list[dict[str, Any]] = []
-    profiles: list[CreatorProfile] = []
-    excluded_profiles: list[CreatorProfile] = []
-    evidence_links: dict[str, list[str]] = {}
     per_query_limit = min(10, max_results)
     enrichment_budget = min(8, max_results)
-    attempted_channel_urls: set[str] = set()
-    enriched_channel_count = 0
-
     budget_exhausted = False
-    for index, query in enumerate(queries, start=1):
+    outcomes: dict[int, tuple[list[dict[str, Any]], str, str, str]] = {}
+
+    def search_one(
+        index: int,
+        query: str,
+    ) -> tuple[int, list[dict[str, Any]], str, str, str]:
         remaining = deadline - time.monotonic() if deadline is not None else None
         if remaining is not None and remaining <= 0:
-            budget_exhausted = True
-            query_diagnostics.append(
-                {
-                    "index": index,
-                    "query": query,
-                    "search_result_count": 0,
-                    "candidate_key_count": len(profiles),
-                    "excluded_non_kol_count": len(excluded_profiles),
-                    "status": "error",
-                    "error": "Search time budget exceeded",
-                }
-            )
-            break
-        if remaining is not None:
-            source.search_timeout_sec = max(1.0, min(10.0, remaining))
-        try:
-            batch = source.search(query=query, max_results=per_query_limit)
-            status = "ok" if batch else "no_results"
-            error = ""
-        except Exception as exc:
-            batch = []
-            status = "error"
-            error = str(exc)[:180]
-        remaining_budget = enrichment_budget - len(attempted_channel_urls)
-        remaining_time = deadline - time.monotonic() if deadline is not None else None
-        if remaining_budget > 0 and (remaining_time is None or remaining_time >= 3):
-            if remaining_time is not None:
-                source.channel_metadata_timeout_sec = max(1.0, min(6.0, remaining_time / 2))
-            enrichment_rows = []
-            for result in batch:
-                if not _matches_topic_evidence(result, relevance_terms):
-                    continue
-                creator_url = str(result.get("creator_url", ""))
-                if not creator_url or creator_url in attempted_channel_urls:
-                    continue
-                attempted_channel_urls.add(creator_url)
-                enrichment_rows.append(result)
-                if len(enrichment_rows) >= remaining_budget:
-                    break
-            enriched_channel_count += _enrich_youtube_channel_evidence(source, enrichment_rows)
-        all_results.extend(batch)
-        profiles, excluded_profiles, evidence_links = _youtube_profiles_from_results(
-            all_results,
-            parser=parser,
-            market=market,
-            source_label="youtube_yt_dlp",
-            max_results=max_results,
-            relevance_terms=relevance_terms,
+            return index, [], "error", "Search time budget exceeded", "youtube_yt_dlp"
+        timeout = max(1.0, min(12.0, remaining)) if remaining is not None else 12.0
+        worker = YouTubeDataSource(
+            search_timeout_sec=timeout,
+            channel_metadata_timeout_sec=6,
         )
+        try:
+            batch = worker.search(query=query, max_results=per_query_limit)
+        except Exception as exc:
+            primary_error = str(exc)[:180]
+            fallback_remaining = deadline - time.monotonic() if deadline is not None else 5.0
+            fallback_timeout = max(1.0, min(5.0, fallback_remaining))
+            fallback = _youtube_public_web_fallback(
+                query,
+                max_results=per_query_limit,
+                timeout_sec=fallback_timeout,
+            )
+            if fallback:
+                return (
+                    index,
+                    fallback,
+                    "fallback_ok",
+                    primary_error,
+                    "youtube_public_web_fallback",
+                )
+            return index, [], "error", primary_error, "youtube_yt_dlp"
+        return (
+            index,
+            batch,
+            "ok" if batch else "no_results",
+            "",
+            "youtube_yt_dlp",
+        )
+
+    active_queries = list(queries)
+    initial_remaining = deadline - time.monotonic() if deadline is not None else None
+    worker_count = (
+        1
+        if max_results == 1 or (initial_remaining is not None and initial_remaining < 1)
+        else 3
+    )
+    if worker_count == 1:
+        attempted_queries: list[str] = []
+        for index, query in enumerate(active_queries, start=1):
+            attempted_queries.append(query)
+            _, batch, status, error, source_name = search_one(index, query)
+            outcomes[index] = (batch, status, error, source_name)
+            if progress_callback is not None:
+                try:
+                    progress_callback(
+                        {
+                            "index": index,
+                            "total": len(active_queries),
+                            "status": status,
+                            "candidate_count": len(batch),
+                        }
+                    )
+                except Exception:
+                    pass
+            has_relevant_channel = any(
+                _matches_topic_evidence(result, relevance_terms)
+                and _is_youtube_profile_url(str(result.get("creator_url", "")))
+                for result in batch
+            )
+            if has_relevant_channel:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
+        active_queries = attempted_queries
+    else:
+        executor = ThreadPoolExecutor(max_workers=min(worker_count, len(active_queries) or 1))
+        futures = {
+            executor.submit(search_one, index, query): index
+            for index, query in enumerate(active_queries, start=1)
+        }
+        try:
+            timeout = max(0.1, deadline - time.monotonic()) if deadline is not None else None
+            for completed, future in enumerate(as_completed(futures, timeout=timeout), start=1):
+                index, batch, status, error, source_name = future.result()
+                outcomes[index] = (batch, status, error, source_name)
+                if progress_callback is not None:
+                    try:
+                        progress_callback(
+                            {
+                                "index": completed,
+                                "total": len(active_queries),
+                                "status": status,
+                                "candidate_count": len(all_results) + len(batch),
+                            }
+                        )
+                    except Exception:
+                        pass
+        except FuturesTimeoutError:
+            budget_exhausted = True
+        finally:
+            for future in futures:
+                if not future.done():
+                    future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    for index, query in enumerate(active_queries, start=1):
+        batch, status, error, source_name = outcomes.get(
+            index,
+            ([], "error", "Search time budget exceeded", "youtube_yt_dlp"),
+        )
+        all_results.extend(batch)
         diagnostic = {
             "index": index,
             "query": query,
             "search_result_count": len(batch),
-            "candidate_key_count": len(profiles),
-            "excluded_non_kol_count": len(excluded_profiles),
             "status": status,
+            "source": source_name,
         }
         if error:
-            diagnostic["error"] = error
+            diagnostic["primary_error" if status == "fallback_ok" else "error"] = error
         query_diagnostics.append(diagnostic)
-        if progress_callback is not None:
-            try:
-                progress_callback(
-                    {
-                        "index": index,
-                        "total": len(queries),
-                        "status": status,
-                        "candidate_count": len(profiles),
-                    }
-                )
-            except Exception:
-                pass
-        if len(profiles) >= max_results:
+
+    enrichment_rows: list[dict[str, Any]] = []
+    attempted_channel_urls: set[str] = set()
+    for result in all_results:
+        if not _matches_topic_evidence(result, relevance_terms):
+            continue
+        creator_url = str(result.get("creator_url", ""))
+        if not creator_url or creator_url in attempted_channel_urls:
+            continue
+        attempted_channel_urls.add(creator_url)
+        enrichment_rows.append(result)
+        if len(enrichment_rows) >= enrichment_budget:
             break
+    remaining_time = deadline - time.monotonic() if deadline is not None else None
+    if remaining_time is not None:
+        source.channel_metadata_timeout_sec = max(1.0, min(6.0, remaining_time / 2))
+    enriched_channel_count = (
+        _enrich_youtube_channel_evidence(source, enrichment_rows)
+        if enrichment_rows and (remaining_time is None or remaining_time >= 2)
+        else 0
+    )
+    profiles, excluded_profiles, evidence_links = _youtube_profiles_from_results(
+        all_results,
+        parser=parser,
+        market=market,
+        source_label="youtube_yt_dlp_or_public_web",
+        max_results=max_results,
+        relevance_terms=relevance_terms,
+    )
+    for diagnostic in query_diagnostics:
+        diagnostic["candidate_key_count"] = len(profiles)
+        diagnostic["excluded_non_kol_count"] = len(excluded_profiles)
+
+    if progress_callback is not None and not outcomes:
+        try:
+            progress_callback(
+                {
+                    "index": len(active_queries),
+                    "total": len(active_queries),
+                    "status": "error",
+                    "candidate_count": 0,
+                }
+            )
+        except Exception:
+            pass
 
     if deadline is not None and time.monotonic() >= deadline:
         budget_exhausted = True
@@ -460,6 +661,9 @@ def _discover_youtube_profiles(
         "excluded_non_kol_count": len(excluded_profiles),
         "channel_metadata_enriched_count": enriched_channel_count,
         "channel_metadata_enrichment_budget": enrichment_budget,
+        "public_web_fallback_query_count": sum(
+            row.get("status") == "fallback_ok" for row in query_diagnostics
+        ),
         "time_budget_exhausted": budget_exhausted,
         "query_diagnostics": query_diagnostics,
     }
@@ -478,7 +682,7 @@ def _cache_key(
 ) -> str:
     payload = json.dumps(
         {
-            "schema_version": 4,
+            "schema_version": 5,
             "platform": platform,
             "market": market,
             "topic": parse_topic_terms(topic),
@@ -654,6 +858,7 @@ def _execute_team_quick_search(
     source_mode = "offline_simulation" if simulate else "free_public_web"
     warnings: list[str] = []
     from_cache = False
+    review_rows: list[dict[str, Any]] = []
     excluded_rows: list[dict[str, Any]] = []
     _run_store.update_stage(_run_id, "searching_sources")
 
@@ -663,6 +868,7 @@ def _execute_team_quick_search(
     cached = None if simulate or search_results is not None else _read_cache(cache_path, cache_hours)
     if cached is not None:
         rows = cached["rows"][:max_results]
+        review_rows = cached.get("review_rows", [])[:max_results]
         excluded_rows = cached.get("excluded_rows", [])
         queries = cached.get("queries", queries)
         source_mode = "free_public_web_cache"
@@ -680,7 +886,7 @@ def _execute_team_quick_search(
                 market=market,
                 source_label="offline_simulation" if simulate else "team_search_results",
                 max_results=discovery_limit,
-                relevance_terms=parse_topic_terms(topic),
+                relevance_terms=expand_topic_terms(topic),
             )
             diagnostics = {
                 "status": "ok",
@@ -693,7 +899,7 @@ def _execute_team_quick_search(
             profiles, excluded_profiles, evidence_links, diagnostics = _discover_youtube_profiles(
                 queries=queries,
                 market=market,
-                relevance_terms=parse_topic_terms(topic),
+                relevance_terms=expand_topic_terms(topic),
                 max_results=discovery_limit,
                 parser=parser,
                 deadline=search_deadline,
@@ -708,7 +914,7 @@ def _execute_team_quick_search(
                     market=market,
                     source_label="offline_simulation" if simulate else "team_search_results",
                     max_results=discovery_limit,
-                    relevance_terms=parse_topic_terms(topic),
+                    relevance_terms=expand_topic_terms(topic),
                 )
                 diagnostics = {
                     "status": "ok",
@@ -723,7 +929,7 @@ def _execute_team_quick_search(
                     market=market,
                     queries=queries,
                     max_results=discovery_limit,
-                    relevance_terms=parse_topic_terms(topic),
+                    relevance_terms=expand_topic_terms(topic),
                     time_budget_sec=max(0.1, search_deadline - time.monotonic()),
                     progress_callback=progress_callback,
                     parallel_queries=2,
@@ -829,7 +1035,16 @@ def _execute_team_quick_search(
                     if targeting_results.get(profile.creator_id, {}).get("target_match_status") == "matched"
                 ]
                 targeting_filtered_count = before - len(profiles)
-            profiles = profiles[:max_results]
+        review_profiles = [
+            profile
+            for profile in profiles
+            if profile.account_type != "creator" or profile.kol_eligibility != "eligible"
+        ][:max_results]
+        profiles = [
+            profile
+            for profile in profiles
+            if profile.account_type == "creator" and profile.kol_eligibility == "eligible"
+        ][:max_results]
         diagnostics["targeting"] = {
             "criteria": targeting_criteria.to_dict(),
             "status_breakdown": dict(targeting_statuses),
@@ -849,6 +1064,13 @@ def _execute_team_quick_search(
             generated_at,
             targeting_results,
         )
+        review_rows = _shortlist_rows(
+            review_profiles,
+            evidence_links,
+            source_mode,
+            generated_at,
+            targeting_results,
+        )
         excluded_rows = _shortlist_rows(
             excluded_profiles,
             evidence_links,
@@ -857,8 +1079,13 @@ def _execute_team_quick_search(
             targeting_results,
         )
         diagnostics["account_type_breakdown"] = dict(
-            Counter(row.get("account_type", "unknown") for row in [*rows, *excluded_rows])
+            Counter(
+                row.get("account_type", "unknown")
+                for row in [*rows, *review_rows, *excluded_rows]
+            )
         )
+        diagnostics["confirmed_creator_count"] = len(rows)
+        diagnostics["identity_review_count"] = len(review_rows)
         cacheable = (
             not simulate
             and search_results is None
@@ -871,6 +1098,7 @@ def _execute_team_quick_search(
                 {
                     "generated_at": generated_at,
                     "rows": rows,
+                    "review_rows": review_rows,
                     "excluded_rows": excluded_rows,
                     "queries": queries,
                     "diagnostics": diagnostics,
@@ -886,8 +1114,15 @@ def _execute_team_quick_search(
         excluded_breakdown = Counter(row.get("account_type", "unknown") for row in excluded_rows)
         summary = ", ".join(f"{key}={value}" for key, value in sorted(excluded_breakdown.items()))
         warnings.append(f"Filtered {len(excluded_rows)} non-KOL accounts ({summary})")
+    if review_rows:
+        warnings.append(
+            f"{len(review_rows)} profile(s) were moved out of the KOL shortlist because "
+            "public evidence does not confirm an individual creator"
+        )
     if not rows:
-        warnings.append("No creator candidates were found; broaden the topic or review filtered accounts")
+        warnings.append(
+            "No confirmed creator candidates were found; review unconfirmed profiles or broaden the topic"
+        )
         if targeting_criteria.is_active() and targeting_criteria.mode == "evidence_only":
             warnings.append(
                 "Evidence-only targeting may have removed candidates with unknown target fields; "
@@ -933,6 +1168,8 @@ def _execute_team_quick_search(
             "source_mode": source_mode,
             "from_cache": from_cache,
             "candidate_count": len(rows),
+            "identity_review_count": len(review_rows),
+            "review_rows": review_rows,
             "excluded_non_kol_count": len(excluded_rows),
             "excluded_account_type_breakdown": dict(
                 Counter(row.get("account_type", "unknown") for row in excluded_rows)
@@ -945,11 +1182,11 @@ def _execute_team_quick_search(
         },
     )
 
-    if persist_candidates and not simulate and rows:
+    if persist_candidates and not simulate and (rows or review_rows):
         _run_store.update_stage(_run_id, "persisting_candidates")
         store = DataStore(data_root=data_root)
         candidate_rows = []
-        for row in rows:
+        for row in [*rows, *review_rows]:
             candidate = dict(row)
             candidate["creator_id"] = _stable_creator_id(platform, row)
             candidate["evidence_links"] = [row["evidence_url"]] if row.get("evidence_url") else []
@@ -965,11 +1202,16 @@ def _execute_team_quick_search(
         write_json(data_root / "raw" / f"{platform}_discovery_candidates.json", candidate_rows)
         write_json(
             data_root / "raw" / f"{platform}_discovery_quality_summary.json",
-            summarize_profiles(profiles, platform=platform, diagnostics=diagnostics),
+            summarize_profiles(
+                _profiles_from_rows([*rows, *review_rows]),
+                platform=platform,
+                diagnostics=diagnostics,
+            ),
         )
 
     return TeamQuickSearchResult(
         rows=rows,
+        review_rows=review_rows,
         excluded_rows=excluded_rows,
         csv_path=str(csv_path),
         tsv_path=str(tsv_path),
@@ -1045,8 +1287,13 @@ def run_team_quick_search(
     query_diagnostics = diagnostics.get("query_diagnostics", [])
     query_errors = [row for row in query_diagnostics if row.get("status") == "error"]
     source_status = str(diagnostics.get("status") or "").lower()
-    if (query_diagnostics and len(query_errors) == len(query_diagnostics) and not result.rows) or (
-        source_status == "error" and not result.rows
+    if (
+        query_diagnostics
+        and len(query_errors) == len(query_diagnostics)
+        and not result.rows
+        and not result.review_rows
+    ) or (
+        source_status == "error" and not result.rows and not result.review_rows
     ):
         final_status = "failed"
     elif query_errors or source_status in {"partial", "error"}:

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from influencer_marketing_system.layer1_collection.sources.youtube_source import YouTubeDataSource
+from influencer_marketing_system.scripts import team_quickstart as team_quickstart_module
 from influencer_marketing_system.scripts.team_quickstart import run_team_quick_search
 from influencer_marketing_system.shared.search_run_store import SearchRunStore
 
@@ -176,6 +177,11 @@ def test_team_search_records_partial_when_one_source_query_fails(tmp_path, monke
 
     monkeypatch.setattr(YouTubeDataSource, "search", fake_search)
     monkeypatch.setattr(
+        team_quickstart_module,
+        "_youtube_public_web_fallback",
+        lambda query, **kwargs: [],
+    )
+    monkeypatch.setattr(
         YouTubeDataSource,
         "fetch_public_channel_metadata",
         lambda self, profile_url: {"creator_url": profile_url},
@@ -204,6 +210,11 @@ def test_team_search_records_failed_when_all_source_queries_fail(tmp_path, monke
         raise TimeoutError("synthetic timeout")
 
     monkeypatch.setattr(YouTubeDataSource, "search", fake_search)
+    monkeypatch.setattr(
+        team_quickstart_module,
+        "_youtube_public_web_fallback",
+        lambda query, **kwargs: [],
+    )
     data_root = tmp_path / "data"
     result = run_team_quick_search(
         platform="youtube",

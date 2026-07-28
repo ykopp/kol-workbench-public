@@ -168,6 +168,7 @@ class InstagramFreeEnrichmentSource(BaseDataSource):
                 name=profile.name,
                 handle=profile.handle,
                 evidence_text=str(metadata.get("description") or ""),
+                allow_person_name=True,
             )
             if classification.kol_eligibility == "excluded" or (
                 profile.account_type == "unknown" and classification.account_type == "creator"
