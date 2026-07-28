@@ -297,6 +297,37 @@ class SearchRunStore:
             rows = [row for row in rows if row.get("status") == status]
         return [dict(row) for row in reversed(rows[-max(0, min(int(limit), self.max_runs)) :])]
 
+    def expire_stale_runs(self, max_age_seconds: float = 180.0) -> int:
+        """Mark abandoned running records failed after the bounded search window."""
+        threshold = max(60.0, float(max_age_seconds))
+        now = datetime.now(timezone.utc)
+        expired = 0
+        with self._exclusive_lock():
+            rows = self._read_unlocked()
+            for row in rows:
+                if row.get("status") != "running":
+                    continue
+                try:
+                    started_at = datetime.fromisoformat(str(row.get("started_at") or ""))
+                    if started_at.tzinfo is None:
+                        started_at = started_at.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    started_at = datetime.fromtimestamp(0, tz=timezone.utc)
+                if (now - started_at).total_seconds() <= threshold:
+                    continue
+                row.update(
+                    {
+                        "status": "failed",
+                        "finished_at": _utc_now(),
+                        "current_stage": "failed",
+                        "error": "Search was interrupted before completion",
+                    }
+                )
+                expired += 1
+            if expired:
+                self._write_unlocked(rows)
+        return expired
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         return next((row for row in reversed(self._read_unlocked()) if row.get("run_id") == run_id), None)
 

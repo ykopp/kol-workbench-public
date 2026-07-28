@@ -244,3 +244,21 @@ def test_compare_runs_requires_existing_ids(tmp_path):
     store = SearchRunStore(tmp_path / "data")
     with pytest.raises(KeyError, match="Both search run IDs"):
         store.compare_runs("missing-one", "missing-two")
+
+
+def test_stale_running_search_is_marked_failed(tmp_path):
+    store = SearchRunStore(tmp_path / "data")
+    run = store.start_run(
+        platform="instagram",
+        market="Global",
+        topic_summary="urban cycling",
+    )
+    store._update(run["run_id"], {"started_at": "2020-01-01T00:00:00+00:00"})
+
+    assert store.expire_stale_runs(max_age_seconds=180) == 1
+
+    record = store.get_run(run["run_id"])
+    assert record["status"] == "failed"
+    assert record["current_stage"] == "failed"
+    assert record["finished_at"]
+    assert record["error"] == "Search was interrupted before completion"

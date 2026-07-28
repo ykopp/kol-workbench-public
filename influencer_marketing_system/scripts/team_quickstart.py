@@ -8,13 +8,14 @@ import hashlib
 import json
 import re
 import sys
+import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
@@ -44,6 +45,7 @@ from influencer_marketing_system.shared.utils import extract_handle, normalize_u
 
 DEFAULT_DATA_ROOT = _ROOT / "influencer_marketing_system" / "data"
 DEFAULT_TOPIC = "smart bike helmet, urban cycling, e-bike safety"
+DEFAULT_SEARCH_TIME_BUDGET_SEC = 45.0
 SHORTLIST_FIELDS = (
     "creator_id",
     "name",
@@ -347,20 +349,40 @@ def _discover_youtube_profiles(
     relevance_terms: list[str],
     max_results: int,
     parser: SkillKOLDiscoverySource,
+    deadline: float | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[CreatorProfile], list[CreatorProfile], dict[str, list[str]], dict[str, Any]]:
     """Run bounded, API-free YouTube searches and retain per-query diagnostics."""
-    source = YouTubeDataSource()
+    source = YouTubeDataSource(search_timeout_sec=10, channel_metadata_timeout_sec=6)
     all_results: list[dict[str, Any]] = []
     query_diagnostics: list[dict[str, Any]] = []
     profiles: list[CreatorProfile] = []
     excluded_profiles: list[CreatorProfile] = []
     evidence_links: dict[str, list[str]] = {}
     per_query_limit = min(10, max_results)
-    enrichment_budget = min(30, max(8, max_results * 2))
+    enrichment_budget = min(8, max_results)
     attempted_channel_urls: set[str] = set()
     enriched_channel_count = 0
 
+    budget_exhausted = False
     for index, query in enumerate(queries, start=1):
+        remaining = deadline - time.monotonic() if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            budget_exhausted = True
+            query_diagnostics.append(
+                {
+                    "index": index,
+                    "query": query,
+                    "search_result_count": 0,
+                    "candidate_key_count": len(profiles),
+                    "excluded_non_kol_count": len(excluded_profiles),
+                    "status": "error",
+                    "error": "Search time budget exceeded",
+                }
+            )
+            break
+        if remaining is not None:
+            source.search_timeout_sec = max(1.0, min(10.0, remaining))
         try:
             batch = source.search(query=query, max_results=per_query_limit)
             status = "ok" if batch else "no_results"
@@ -370,7 +392,10 @@ def _discover_youtube_profiles(
             status = "error"
             error = str(exc)[:180]
         remaining_budget = enrichment_budget - len(attempted_channel_urls)
-        if remaining_budget > 0:
+        remaining_time = deadline - time.monotonic() if deadline is not None else None
+        if remaining_budget > 0 and (remaining_time is None or remaining_time >= 3):
+            if remaining_time is not None:
+                source.channel_metadata_timeout_sec = max(1.0, min(6.0, remaining_time / 2))
             enrichment_rows = []
             for result in batch:
                 if not _matches_topic_evidence(result, relevance_terms):
@@ -403,18 +428,43 @@ def _discover_youtube_profiles(
         if error:
             diagnostic["error"] = error
         query_diagnostics.append(diagnostic)
+        if progress_callback is not None:
+            try:
+                progress_callback(
+                    {
+                        "index": index,
+                        "total": len(queries),
+                        "status": status,
+                        "candidate_count": len(profiles),
+                    }
+                )
+            except Exception:
+                pass
         if len(profiles) >= max_results:
             break
 
+    if deadline is not None and time.monotonic() >= deadline:
+        budget_exhausted = True
     diagnostics = {
-        "status": "ok" if profiles else "no_results",
+        "status": (
+            "partial"
+            if budget_exhausted and profiles
+            else "error"
+            if budget_exhausted
+            else "ok"
+            if profiles
+            else "no_results"
+        ),
         "input_result_count": len(all_results),
         "candidate_count": len(profiles),
         "excluded_non_kol_count": len(excluded_profiles),
         "channel_metadata_enriched_count": enriched_channel_count,
         "channel_metadata_enrichment_budget": enrichment_budget,
+        "time_budget_exhausted": budget_exhausted,
         "query_diagnostics": query_diagnostics,
     }
+    if budget_exhausted:
+        diagnostics["error"] = "Search time budget exceeded"
     return profiles, excluded_profiles, evidence_links, diagnostics
 
 
@@ -452,7 +502,10 @@ def _read_cache(path: Path, cache_hours: int) -> dict[str, Any] | None:
             generated_at = generated_at.replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) - generated_at > timedelta(hours=cache_hours):
             return None
-        if not isinstance(payload.get("rows"), list):
+        if not isinstance(payload.get("rows"), list) or not payload["rows"]:
+            return None
+        diagnostics = payload.get("diagnostics") or {}
+        if str(diagnostics.get("status") or "ok").lower() != "ok":
             return None
         return payload
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -570,6 +623,8 @@ def _execute_team_quick_search(
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
     targeting: TargetingCriteria | dict[str, Any] | None = None,
+    search_time_budget_sec: float = DEFAULT_SEARCH_TIME_BUDGET_SEC,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     _run_store: SearchRunStore,
     _run_id: str,
 ) -> tuple[TeamQuickSearchResult, dict[str, Any]]:
@@ -586,6 +641,9 @@ def _execute_team_quick_search(
     data_root = Path(data_root)
     output_dir = Path(output_dir) if output_dir else data_root / "reports" / "team_shortlists"
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    search_started_at = time.monotonic()
+    search_time_budget_sec = max(0.1, float(search_time_budget_sec))
+    search_deadline = search_started_at + search_time_budget_sec
     queries = build_team_search_queries(
         platform,
         market,
@@ -638,9 +696,11 @@ def _execute_team_quick_search(
                 relevance_terms=parse_topic_terms(topic),
                 max_results=discovery_limit,
                 parser=parser,
+                deadline=search_deadline,
+                progress_callback=progress_callback,
             )
         else:
-            source = LiveWebKOLDiscoverySource(evidence_parser=parser, timeout_sec=8)
+            source = LiveWebKOLDiscoverySource(evidence_parser=parser, timeout_sec=5)
             if search_results is not None:
                 profiles = source.discover_profiles_from_results(
                     search_results,
@@ -664,20 +724,48 @@ def _execute_team_quick_search(
                     queries=queries,
                     max_results=discovery_limit,
                     relevance_terms=parse_topic_terms(topic),
+                    time_budget_sec=max(0.1, search_deadline - time.monotonic()),
+                    progress_callback=progress_callback,
+                    parallel_queries=2,
                 )
+                budget_exhausted = source.last_budget_exhausted
                 diagnostics = {
-                    "status": "ok",
+                    "status": (
+                        "partial"
+                        if budget_exhausted and profiles
+                        else "error"
+                        if budget_exhausted
+                        else "ok"
+                    ),
                     "candidate_count": len(profiles),
                     "excluded_non_kol_count": len(source.last_excluded_profiles),
                     "query_diagnostics": source.last_query_diagnostics,
+                    "time_budget_exhausted": budget_exhausted,
                 }
+                if budget_exhausted:
+                    diagnostics["error"] = "Search time budget exceeded"
                 errors = [row for row in source.last_query_diagnostics if row.get("status") == "error"]
                 if errors:
                     warnings.append(f"{len(errors)} public search queries failed or timed out")
             evidence_links = source.last_evidence_links
             excluded_profiles = source.last_excluded_profiles
-            if platform == "instagram" and not simulate and search_results is None and profiles:
-                instagram_enricher = InstagramFreeEnrichmentSource(max_profiles=min(discovery_limit, 20))
+            remaining_for_enrichment = search_deadline - time.monotonic()
+            if (
+                platform == "instagram"
+                and not simulate
+                and search_results is None
+                and profiles
+                and remaining_for_enrichment >= 3
+            ):
+                enrichment_limit = min(
+                    discovery_limit,
+                    8,
+                    max(1, int(remaining_for_enrichment // 2)),
+                )
+                instagram_enricher = InstagramFreeEnrichmentSource(
+                    max_profiles=enrichment_limit,
+                    request_timeout=max(1.0, min(4.0, remaining_for_enrichment / 2)),
+                )
                 profiles = instagram_enricher.enrich_profiles_public(profiles)
                 diagnostics["instagram_public_metadata"] = instagram_enricher.last_summary
                 newly_excluded = [profile for profile in profiles if profile.kol_eligibility == "excluded"]
@@ -687,6 +775,24 @@ def _execute_team_quick_search(
                 diagnostics["instagram_public_metadata"]["newly_excluded_non_kol_count"] = len(
                     newly_excluded
                 )
+            elif platform == "instagram" and profiles and remaining_for_enrichment < 3:
+                diagnostics["instagram_public_metadata"] = {
+                    "attempted": 0,
+                    "enriched": 0,
+                    "skipped": "search_time_budget",
+                }
+                warnings.append("Instagram profile enrichment skipped because the search time budget was exhausted")
+        elapsed_seconds = time.monotonic() - search_started_at
+        diagnostics["elapsed_seconds"] = round(elapsed_seconds, 2)
+        diagnostics["time_budget_sec"] = search_time_budget_sec
+        if elapsed_seconds >= search_time_budget_sec:
+            diagnostics["time_budget_exhausted"] = True
+            diagnostics["status"] = "partial" if profiles else "error"
+            diagnostics.setdefault("error", "Search time budget exceeded")
+            warnings.append(
+                f"Search stopped at the {search_time_budget_sec:.0f}-second time limit; "
+                "available partial results were retained"
+            )
         targeting_results = {
             profile.creator_id: evaluate_targeting(profile, targeting_criteria)
             for profile in [*profiles, *excluded_profiles]
@@ -753,7 +859,13 @@ def _execute_team_quick_search(
         diagnostics["account_type_breakdown"] = dict(
             Counter(row.get("account_type", "unknown") for row in [*rows, *excluded_rows])
         )
-        if not simulate and search_results is None:
+        cacheable = (
+            not simulate
+            and search_results is None
+            and bool(rows)
+            and str(diagnostics.get("status") or "ok").lower() == "ok"
+        )
+        if cacheable:
             write_json(
                 cache_path,
                 {
@@ -763,6 +875,10 @@ def _execute_team_quick_search(
                     "queries": queries,
                     "diagnostics": diagnostics,
                 },
+            )
+        elif not simulate and search_results is None:
+            diagnostics["cache_write_skipped"] = (
+                "no_candidates" if not rows else "source_not_fully_successful"
             )
 
     _run_store.update_stage(_run_id, "evaluating_candidates")
@@ -881,6 +997,8 @@ def run_team_quick_search(
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
     targeting: TargetingCriteria | dict[str, Any] | None = None,
+    search_time_budget_sec: float = DEFAULT_SEARCH_TIME_BUDGET_SEC,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> TeamQuickSearchResult:
     """Generate a shortlist and journal the complete manual search lifecycle."""
     root = Path(data_root)
@@ -911,6 +1029,8 @@ def run_team_quick_search(
             cache_hours=cache_hours,
             search_results=search_results,
             targeting=criteria,
+            search_time_budget_sec=search_time_budget_sec,
+            progress_callback=progress_callback,
             _run_store=run_store,
             _run_id=run_id,
         )
@@ -986,6 +1106,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--follower-min", type=int, default=None)
     parser.add_argument("--follower-max", type=int, default=None)
     parser.add_argument("--targeting-mode", choices=["rank_all", "evidence_only"], default="rank_all")
+    parser.add_argument(
+        "--search-time-budget",
+        type=float,
+        default=DEFAULT_SEARCH_TIME_BUDGET_SEC,
+        help="Maximum live-search time in seconds before returning partial results",
+    )
     args = parser.parse_args(argv)
 
     result = run_team_quick_search(
@@ -1010,6 +1136,7 @@ def main(argv: list[str] | None = None) -> int:
             "follower_max": args.follower_max,
             "mode": args.targeting_mode,
         },
+        search_time_budget_sec=args.search_time_budget,
     )
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.rows else 2
