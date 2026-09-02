@@ -14,7 +14,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
@@ -204,6 +203,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         self.last_excluded_profiles: list[CreatorProfile] = []
         self.last_budget_exhausted = False
         self._query_timeout_sec = float(timeout_sec)
+        self._last_provider_error: tuple[str, str] | None = None
 
     def search(
         self,
@@ -259,7 +259,9 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             else None
         )
         query_list = list(queries)
-        parallel_queries = max(1, min(int(parallel_queries), 2, len(query_list) or 1))
+        # Network work stays sequential so returning from the time budget also
+        # means no uncancellable search threads remain in the background.
+        parallel_queries = 1
         search_outcomes: dict[int, tuple[list[dict[str, str]], str]] = {}
 
         def search_one(index: int, query: str) -> tuple[int, list[dict[str, str]], str]:
@@ -291,54 +293,30 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             )
             if results:
                 return index, results, ""
+            if worker._last_provider_error and worker._last_provider_error[0] in {
+                "rate_limited",
+                "captcha",
+                "timeout",
+            }:
+                code, message = worker._last_provider_error
+                return index, [], f"{code}: {message}"
             try:
                 search_html = worker.fetcher(query)
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 print(f"[L1]   Live web search failed for {query!r}: {exc}", file=sys.stderr)
-                return index, [], str(exc)[:180]
+                code = worker._classify_provider_error(str(exc))
+                return index, [], f"{code}: {str(exc)[:180]}"
+            block_code = worker._blocked_page_code(search_html)
+            if block_code:
+                return index, [], f"{block_code}: search provider returned a verification page"
             return index, worker._parse_search_html(search_html, platform=platform), ""
 
-        if parallel_queries > 1:
-            executor = ThreadPoolExecutor(max_workers=parallel_queries)
-            futures = {
-                executor.submit(search_one, index, query): index
-                for index, query in enumerate(query_list, start=1)
-            }
-            try:
-                timeout = (
-                    max(0.1, deadline - time.monotonic())
-                    if deadline is not None
-                    else None
-                )
-                completed_queries = 0
-                discovered_results = 0
-                for future in as_completed(futures, timeout=timeout):
-                    index, results, error = future.result()
-                    search_outcomes[index] = (results, error)
-                    completed_queries += 1
-                    discovered_results += len(results)
-                    self._notify_progress(
-                        progress_callback,
-                        index=completed_queries,
-                        total=len(query_list),
-                        query_index=index,
-                        status="error" if error else "ok",
-                        candidate_count=discovered_results,
-                    )
-            except FuturesTimeoutError:
+        for index, query in enumerate(query_list, start=1):
+            _, results, error = search_one(index, query)
+            search_outcomes[index] = (results, error)
+            if error.startswith("Search time budget exceeded"):
                 self.last_budget_exhausted = True
-            finally:
-                for future in futures:
-                    if not future.done():
-                        future.cancel()
-                executor.shutdown(wait=not self.last_budget_exhausted, cancel_futures=True)
-        else:
-            for index, query in enumerate(query_list, start=1):
-                _, results, error = search_one(index, query)
-                search_outcomes[index] = (results, error)
-                if error.startswith("Search time budget exceeded"):
-                    self.last_budget_exhausted = True
-                    break
+                break
 
         for index, query in enumerate(query_list, start=1):
             if index not in search_outcomes:
@@ -369,6 +347,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
             if search_error:
                 query_diag["status"] = "error"
                 query_diag["error"] = search_error
+                query_diag["error_code"] = search_error.split(":", 1)[0]
                 self.last_query_diagnostics.append(query_diag)
                 if parallel_queries == 1:
                     self._notify_progress(
@@ -380,6 +359,8 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                     )
                 continue
             query_diag["search_result_count"] = len(results)
+            if not results:
+                query_diag["status"] = "no_results"
             for result in results:
                 if not is_requested_platform_url(result.get("url", ""), platform):
                     continue
@@ -480,10 +461,14 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 continue
             text = (
                 f"{result.get('title', '')} {result.get('snippet', '')} "
-                f"{result.get('url', '')}"
+                f"{result.get('url', '')} {result.get('creator_url', '')} "
+                f"{result.get('creator_handle', '')}"
             )
             evidence_url = result.get("url", "")
-            evidence_handle = extract_handle(evidence_url, platform)
+            creator_url = str(result.get("creator_url") or "").strip()
+            evidence_handle = str(
+                result.get("creator_handle") or extract_handle(evidence_url, platform)
+            ).lstrip("@").strip()
             evidence = self.evidence_parser._evidence_from_text(
                 text=text,
                 platform=platform,
@@ -496,6 +481,12 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                 confidence=0.54,
                 observed_or_inferred="Inferred",
             )
+            if (
+                creator_url
+                and is_requested_platform_url(creator_url, platform)
+                and not is_social_content_url(creator_url, platform)
+            ):
+                evidence.profile_url = creator_url
             key = self.evidence_parser._dedupe_key(evidence)
             if key:
                 evidence_by_key.setdefault(key, []).append(evidence)
@@ -551,6 +542,7 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
         except Exception:
             return []
         rows: list[dict[str, str]] = []
+        self._last_provider_error = None
         if platform.lower() not in PUBLIC_SEARCH_DOMAINS:
             return []
         try:
@@ -568,8 +560,31 @@ class LiveWebKOLDiscoverySource(BaseDataSource):
                     rows.append({"url": url, "title": title, "snippet": snippet})
         except Exception as exc:
             print(f"[L1]   ddgs search failed for {query!r}: {exc}", file=sys.stderr)
+            self._last_provider_error = (self._classify_provider_error(str(exc)), str(exc)[:180])
             return []
         return rows
+
+    @staticmethod
+    def _classify_provider_error(message: str) -> str:
+        lowered = (message or "").casefold()
+        if "429" in lowered or "rate limit" in lowered or "ratelimit" in lowered:
+            return "rate_limited"
+        if any(token in lowered for token in ("captcha", "verify you are human", "unusual traffic")):
+            return "captcha"
+        if "timeout" in lowered or "timed out" in lowered:
+            return "timeout"
+        return "provider_error"
+
+    @staticmethod
+    def _blocked_page_code(search_html: str) -> str:
+        text = re.sub(r"<[^>]+>", " ", search_html or "").casefold()
+        if any(token in text for token in ("unusual traffic", "verify you are human", "captcha")):
+            return "captcha"
+        if any(token in text for token in ("too many requests", "rate limit exceeded")):
+            return "rate_limited"
+        if "before you continue to google" in text or "consent.google" in text:
+            return "consent_required"
+        return ""
 
     def _fetch_duckduckgo_html(self, query: str) -> str:
         url = "https://duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})

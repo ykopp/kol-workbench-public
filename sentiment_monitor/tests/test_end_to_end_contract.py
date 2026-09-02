@@ -55,7 +55,7 @@ def test_weekly_manual_run_is_windowed_auditable_and_offline(tmp_path):
         assert kwargs["days"] == 7
         if module_name == "collect_reddit":
             _write_jsonl(
-                base / "data" / "raw" / "fresh_reddit.jsonl",
+                base / "data" / "raw" / "manual-contract_reddit.jsonl",
                 [_mention("fresh", "2026-07-10T12:00:00+00:00")],
             )
             return [{}], {

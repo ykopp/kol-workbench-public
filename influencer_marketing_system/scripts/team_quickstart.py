@@ -22,8 +22,14 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from influencer_marketing_system.layer1_collection.sources.discovery_quality import summarize_profiles
+from influencer_marketing_system.layer1_collection.sources.ego_browser_kol_discovery import (
+    EgoBrowserKOLDiscoverySource,
+)
 from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
     InstagramFreeEnrichmentSource,
+)
+from influencer_marketing_system.layer1_collection.sources.instagram_opencli import (
+    InstagramOpenCLISource,
 )
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import (
     LiveWebKOLDiscoverySource,
@@ -207,7 +213,7 @@ def build_team_search_queries(
             ],
             [f"{term} YouTube creator" for term in term_queries],
         ]
-        queries = [query for group in query_groups for query in group]
+        queries = list(dict.fromkeys(query for group in query_groups for query in group))
         return queries[: max(1, min(int(max_queries), 12))]
 
     domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform)
@@ -224,24 +230,73 @@ def build_team_search_queries(
     }
     market_query = market_hints.get(market_term.lower(), f'"{market_term}"')
     primary_queries = [
-        (
-            f"site:{domain} {term} {market_query} {role}"
-            if index == 0
-            else f"site:{domain} {term} {role}"
-        )
-        for index, (term, role) in enumerate(primary_pairs())
+        f"site:{domain} {term} {market_query} {role}"
+        for term, role in primary_pairs()
     ]
     query_groups = [
         primary_queries,
         [
-            f"site:{domain} {term} {role_hint(index)}"
+            f"site:{domain} {term} {market_query} {role_hint(index)}"
             for index, term in enumerate(term_queries)
         ],
-        [f"site:{domain} {term} review" for term in term_queries],
-        [f"site:{domain}/{path} {term} creator" for term in term_queries],
+        [f"site:{domain} {term} {market_query} review" for term in term_queries],
+        [
+            f"site:{domain}/{path} {term} {market_query} creator"
+            for term in term_queries
+        ],
     ]
-    queries = [query for group in query_groups for query in group]
+    queries = list(dict.fromkeys(query for group in query_groups for query in group))
     return queries[: max(1, min(int(max_queries), 12))]
+
+
+def build_ego_browser_queries(
+    platform: str,
+    market: str,
+    topic: str,
+    max_queries: int = 2,
+) -> list[str]:
+    """Build relaxed browser queries after structured public search underperforms."""
+    domain = SUPPORTED_PUBLIC_WEB_PLATFORMS.get(platform.strip().lower())
+    if not domain:
+        return []
+    generic = {"best", "creator", "influencer", "review", "reviewer", "with"}
+    tokens: list[str] = []
+    for term in expand_topic_terms(topic):
+        for token in re.findall(r"[a-z0-9]+", term.casefold()):
+            if len(token) >= 4 and token not in generic and token not in tokens:
+                tokens.append(token)
+    if not tokens:
+        tokens = ["cycling"]
+    topic_pair = " ".join(tokens[:2])
+    topic_detail = " ".join(tokens[:3])
+    market_hint = {
+        "north america": "USA Canada",
+        "united states": "USA",
+        "canada": "Canada",
+        "united kingdom": "UK",
+        "global": "",
+    }.get((market or "Global").strip().casefold(), (market or "").strip())
+    queries = [
+        " ".join(part for part in (f"site:{domain}", topic_pair, "creator", market_hint) if part),
+        " ".join(part for part in (f"site:{domain}", topic_detail, "creator") if part),
+    ]
+    return list(dict.fromkeys(queries))[: max(1, min(int(max_queries), 2))]
+
+
+def ego_browser_relevance_terms(topic: str) -> list[str]:
+    """Retain a visible topic gate while allowing broad browser discovery."""
+    terms = list(expand_topic_terms(topic))
+    generic = {"best", "creator", "influencer", "review", "reviewer", "with"}
+    for term in list(terms):
+        tokens = [
+            token
+            for token in re.findall(r"[a-z0-9]+", term.casefold())
+            if len(token) >= 4 and token not in generic
+        ]
+        if len(tokens) >= 2:
+            terms.append(" ".join(tokens[:2]))
+        terms.extend(tokens)
+    return list(dict.fromkeys(terms))[:20]
 
 
 def simulated_search_results(platform: str, market: str, topic: str, count: int) -> list[dict[str, str]]:
@@ -679,16 +734,20 @@ def _cache_key(
     max_queries: int,
     max_results: int,
     targeting: TargetingCriteria,
+    use_opencli_instagram: bool,
+    use_ego_browser_fallback: bool,
 ) -> str:
     payload = json.dumps(
         {
-            "schema_version": 5,
+            "schema_version": 7,
             "platform": platform,
             "market": market,
             "topic": parse_topic_terms(topic),
             "max_queries": max_queries,
             "max_results": max_results,
             "targeting": targeting.to_dict(),
+            "use_opencli_instagram": use_opencli_instagram,
+            "use_ego_browser_fallback": use_ego_browser_fallback,
         },
         ensure_ascii=True,
         sort_keys=True,
@@ -721,7 +780,13 @@ def _write_table(path: Path, rows: list[dict[str, Any]], delimiter: str, encodin
     with path.open("w", encoding=encoding, newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=SHORTLIST_FIELDS, delimiter=delimiter, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(
+            {
+                key: f"'{value}" if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
+                for key, value in row.items()
+            }
+            for row in rows
+        )
 
 
 def _shortlist_rows(
@@ -813,6 +878,59 @@ def _stable_creator_id(platform: str, row: dict[str, Any]) -> str:
     return f"{platform}_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
 
 
+def _merge_profile_collections(
+    primary: list[CreatorProfile],
+    secondary: list[CreatorProfile],
+    primary_evidence: dict[str, list[str]],
+    secondary_evidence: dict[str, list[str]],
+) -> tuple[list[CreatorProfile], dict[str, list[str]]]:
+    """Merge sources by platform/handle while retaining canonical evidence links."""
+    merged = list(primary)
+    evidence = {key: list(value) for key, value in primary_evidence.items()}
+    by_key = {
+        (profile.platform.casefold(), profile.handle.lstrip("@").casefold()): profile
+        for profile in merged
+        if profile.handle
+    }
+    for candidate in secondary:
+        key = (candidate.platform.casefold(), candidate.handle.lstrip("@").casefold())
+        existing = by_key.get(key)
+        if existing is None:
+            merged.append(candidate)
+            by_key[key] = candidate
+            existing = candidate
+        else:
+            existing.name = candidate.name or existing.name
+            existing.followers = (
+                candidate.followers if candidate.followers is not None else existing.followers
+            )
+            existing.total_posts = (
+                candidate.total_posts if candidate.total_posts is not None else existing.total_posts
+            )
+            existing.bio = candidate.bio or existing.bio
+            existing.content_categories = list(
+                dict.fromkeys([*existing.content_categories, *candidate.content_categories])
+            )
+            if candidate.kol_eligibility == "excluded" or (
+                existing.account_type == "unknown" and candidate.account_type != "unknown"
+            ):
+                existing.account_type = candidate.account_type
+                existing.account_type_confidence = candidate.account_type_confidence
+                existing.account_type_reason = candidate.account_type_reason
+                existing.kol_eligibility = candidate.kol_eligibility
+            existing.confidence = max(existing.confidence, candidate.confidence)
+            if candidate.source and candidate.source not in existing.source:
+                existing.source = (
+                    f"{existing.source}+{candidate.source}" if existing.source else candidate.source
+                )
+        links = [
+            *evidence.get(existing.creator_id, []),
+            *secondary_evidence.get(candidate.creator_id, []),
+        ]
+        evidence[existing.creator_id] = list(dict.fromkeys(link for link in links if link))
+    return merged, evidence
+
+
 def _execute_team_quick_search(
     *,
     platform: str = "instagram",
@@ -827,6 +945,8 @@ def _execute_team_quick_search(
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
     targeting: TargetingCriteria | dict[str, Any] | None = None,
+    use_opencli_instagram: bool = False,
+    use_ego_browser_fallback: bool = False,
     search_time_budget_sec: float = DEFAULT_SEARCH_TIME_BUDGET_SEC,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     _run_store: SearchRunStore,
@@ -841,7 +961,11 @@ def _execute_team_quick_search(
     targeting_criteria = (
         targeting if isinstance(targeting, TargetingCriteria) else TargetingCriteria.from_dict(targeting)
     )
-    discovery_limit = min(100, max_results * 3) if targeting_criteria.is_active() else max_results
+    discovery_limit = (
+        max_results
+        if platform == "youtube"
+        else min(100, max(max_results * 3, max_results + 20))
+    )
     data_root = Path(data_root)
     output_dir = Path(output_dir) if output_dir else data_root / "reports" / "team_shortlists"
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -863,7 +987,17 @@ def _execute_team_quick_search(
     _run_store.update_stage(_run_id, "searching_sources")
 
     cache_path = data_root / "raw" / "quick_search_cache" / (
-        _cache_key(platform, market, topic, max_queries, max_results, targeting_criteria) + ".json"
+        _cache_key(
+            platform,
+            market,
+            topic,
+            max_queries,
+            max_results,
+            targeting_criteria,
+            use_opencli_instagram,
+            use_ego_browser_fallback,
+        )
+        + ".json"
     )
     cached = None if simulate or search_results is not None else _read_cache(cache_path, cache_hours)
     if cached is not None:
@@ -871,7 +1005,7 @@ def _execute_team_quick_search(
         review_rows = cached.get("review_rows", [])[:max_results]
         excluded_rows = cached.get("excluded_rows", [])
         queries = cached.get("queries", queries)
-        source_mode = "free_public_web_cache"
+        source_mode = f"{cached.get('source_mode') or 'free_public_web'}_cache"
         from_cache = True
         profiles = _profiles_from_rows(rows)
         diagnostics = cached.get("diagnostics", {})
@@ -907,6 +1041,52 @@ def _execute_team_quick_search(
             )
         else:
             source = LiveWebKOLDiscoverySource(evidence_parser=parser, timeout_sec=5)
+            opencli_source: InstagramOpenCLISource | None = None
+            opencli_profiles: list[CreatorProfile] = []
+            opencli_evidence: dict[str, list[str]] = {}
+            opencli_summary: dict[str, Any] = {}
+            if (
+                platform == "instagram"
+                and use_opencli_instagram
+                and not simulate
+                and search_results is None
+            ):
+                if InstagramOpenCLISource.is_installed():
+                    opencli_budget = min(
+                        18.0,
+                        max(8.0, search_time_budget_sec * 0.40),
+                    )
+                    opencli_source = InstagramOpenCLISource(
+                        timeout_sec=min(12.0, max(6.0, opencli_budget - 1.0))
+                    )
+                    opencli_deadline = min(
+                        search_deadline,
+                        time.monotonic() + opencli_budget,
+                    )
+                    opencli_profiles, opencli_evidence = opencli_source.discover_profiles(
+                        # OpenCLI searches accounts rather than post text. One focused
+                        # query preserves enough time for profile validation and the
+                        # public-web fallback inside the shared 45-second budget.
+                        queries=expand_topic_terms(topic)[:1],
+                        market=market,
+                        relevance_terms=expand_topic_terms(topic),
+                        max_results=min(discovery_limit, 8),
+                        deadline=opencli_deadline,
+                    )
+                    opencli_summary = dict(opencli_source.last_summary)
+                    if opencli_summary.get("status") == "error":
+                        warnings.append(
+                            "OpenCLI Instagram account search was unavailable; public web fallback was used"
+                        )
+                else:
+                    opencli_summary = {
+                        "provider": "instagram_agent_reach_opencli",
+                        "status": "unavailable",
+                        "error_code": "opencli_not_installed",
+                    }
+                    warnings.append(
+                        "OpenCLI Instagram was enabled but is not installed; public web fallback was used"
+                    )
             if search_results is not None:
                 profiles = source.discover_profiles_from_results(
                     search_results,
@@ -924,23 +1104,34 @@ def _execute_team_quick_search(
                     "query_diagnostics": [],
                 }
             else:
+                remaining_before_public = max(0.1, search_deadline - time.monotonic())
+                browser_reserve = (
+                    min(20.0, max(6.0, search_time_budget_sec * 0.35))
+                    if use_ego_browser_fallback and EgoBrowserKOLDiscoverySource.is_installed()
+                    else 0.0
+                )
                 profiles = source.discover_profiles(
                     platform=platform,
                     market=market,
                     queries=queries,
                     max_results=discovery_limit,
                     relevance_terms=expand_topic_terms(topic),
-                    time_budget_sec=max(0.1, search_deadline - time.monotonic()),
+                    time_budget_sec=max(0.1, remaining_before_public - browser_reserve),
                     progress_callback=progress_callback,
                     parallel_queries=2,
                 )
                 budget_exhausted = source.last_budget_exhausted
+                errors = [
+                    row for row in source.last_query_diagnostics if row.get("status") == "error"
+                ]
                 diagnostics = {
                     "status": (
                         "partial"
-                        if budget_exhausted and profiles
+                        if (budget_exhausted or errors) and profiles
                         else "error"
-                        if budget_exhausted
+                        if budget_exhausted or (errors and not profiles)
+                        else "no_results"
+                        if not profiles
                         else "ok"
                     ),
                     "candidate_count": len(profiles),
@@ -950,11 +1141,115 @@ def _execute_team_quick_search(
                 }
                 if budget_exhausted:
                     diagnostics["error"] = "Search time budget exceeded"
-                errors = [row for row in source.last_query_diagnostics if row.get("status") == "error"]
                 if errors:
                     warnings.append(f"{len(errors)} public search queries failed or timed out")
             evidence_links = source.last_evidence_links
             excluded_profiles = source.last_excluded_profiles
+            if opencli_profiles:
+                profiles, evidence_links = _merge_profile_collections(
+                    profiles,
+                    opencli_profiles,
+                    evidence_links,
+                    opencli_evidence,
+                )
+                source_mode = "agent_reach_opencli+free_public_web"
+            remaining_for_enrichment = search_deadline - time.monotonic()
+            if (
+                opencli_source is not None
+                and profiles
+                and remaining_for_enrichment >= 3
+            ):
+                profiles = opencli_source.enrich_profiles(
+                    profiles,
+                    relevance_terms=expand_topic_terms(topic),
+                    max_profiles=min(discovery_limit, 4),
+                    deadline=search_deadline,
+                )
+                opencli_summary = dict(opencli_source.last_summary)
+                enriched_count = int(
+                    (opencli_summary.get("profile_enrichment") or {}).get("enriched") or 0
+                )
+                if enriched_count:
+                    source_mode = "agent_reach_opencli+free_public_web"
+            if platform == "instagram" and use_opencli_instagram:
+                diagnostics["instagram_opencli"] = opencli_summary
+                if opencli_summary.get("status") in {"error", "partial", "unavailable"}:
+                    diagnostics["status"] = "partial" if profiles else "error"
+            browser_threshold = min(discovery_limit, max(5, max_results // 2))
+            browser_needed = (
+                use_ego_browser_fallback
+                and not simulate
+                and search_results is None
+                and len(profiles) < browser_threshold
+            )
+            if browser_needed:
+                browser_remaining = search_deadline - time.monotonic()
+                browser_installed = EgoBrowserKOLDiscoverySource.is_installed()
+                if browser_installed and browser_remaining >= 3:
+                    browser_source = EgoBrowserKOLDiscoverySource(
+                        evidence_parser=parser,
+                        timeout_sec=min(20.0, browser_remaining),
+                    )
+                    browser_queries = build_ego_browser_queries(
+                        platform,
+                        market,
+                        topic,
+                        max_queries=min(2, max_queries),
+                    )
+                    browser_profiles = browser_source.discover_profiles(
+                        platform=platform,
+                        market=market,
+                        queries=browser_queries,
+                        max_results=discovery_limit,
+                        relevance_terms=ego_browser_relevance_terms(topic),
+                        time_budget_sec=browser_remaining,
+                        max_queries=2,
+                    )
+                    diagnostics["ego_browser_queries"] = browser_queries
+                    diagnostics["ego_browser"] = browser_source.last_summary
+                    diagnostics["ego_browser_query_diagnostics"] = (
+                        browser_source.last_query_diagnostics
+                    )
+                    if browser_profiles:
+                        profiles, evidence_links = _merge_profile_collections(
+                            profiles,
+                            browser_profiles,
+                            evidence_links,
+                            browser_source.last_evidence_links,
+                        )
+                        excluded_profiles.extend(browser_source.last_excluded_profiles)
+                        source_mode = f"{source_mode}+ego_browser"
+                        if diagnostics.get("status") == "error":
+                            diagnostics["status"] = "partial"
+                    else:
+                        browser_status = str(
+                            browser_source.last_summary.get("status") or "error"
+                        )
+                        warnings.append(
+                            f"EgoLite browser fallback returned no candidates ({browser_status})"
+                        )
+                        if not profiles:
+                            diagnostics["status"] = "error"
+                            diagnostics["error"] = (
+                                browser_source.last_summary.get("error")
+                                or f"EgoLite browser fallback: {browser_status}"
+                            )
+                else:
+                    diagnostics["ego_browser"] = {
+                        "provider": "ego_browser_google",
+                        "status": "unavailable" if not browser_installed else "skipped",
+                        "error_code": (
+                            "ego_browser_not_installed"
+                            if not browser_installed
+                            else "search_time_budget"
+                        ),
+                    }
+                    warnings.append(
+                        "EgoLite browser fallback was unavailable or had no remaining time budget"
+                    )
+            # OpenCLI profile/feed calls can consume most of the remaining
+            # budget. Recalculate before starting the public metadata pass
+            # instead of using the stale pre-OpenCLI value.
             remaining_for_enrichment = search_deadline - time.monotonic()
             if (
                 platform == "instagram"
@@ -1102,6 +1397,7 @@ def _execute_team_quick_search(
                     "excluded_rows": excluded_rows,
                     "queries": queries,
                     "diagnostics": diagnostics,
+                    "source_mode": source_mode,
                 },
             )
         elif not simulate and search_results is None:
@@ -1239,6 +1535,8 @@ def run_team_quick_search(
     cache_hours: int = 24,
     search_results: list[dict[str, str]] | None = None,
     targeting: TargetingCriteria | dict[str, Any] | None = None,
+    use_opencli_instagram: bool = False,
+    use_ego_browser_fallback: bool = False,
     search_time_budget_sec: float = DEFAULT_SEARCH_TIME_BUDGET_SEC,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> TeamQuickSearchResult:
@@ -1253,7 +1551,15 @@ def run_team_quick_search(
         market=market,
         topic_summary=", ".join(parse_topic_terms(topic)),
         targeting_summary=criteria.summary() or "none",
-        source_mode="offline_simulation" if simulate else "free_public_web",
+        source_mode=(
+            "offline_simulation"
+            if simulate
+            else "agent_reach_opencli+free_public_web"
+            if platform.strip().lower() == "instagram" and use_opencli_instagram
+            else "free_public_web+ego_browser_fallback"
+            if use_ego_browser_fallback
+            else "free_public_web"
+        ),
     )
     run_id = str(run["run_id"])
 
@@ -1271,6 +1577,8 @@ def run_team_quick_search(
             cache_hours=cache_hours,
             search_results=search_results,
             targeting=criteria,
+            use_opencli_instagram=use_opencli_instagram,
+            use_ego_browser_fallback=use_ego_browser_fallback,
             search_time_budget_sec=search_time_budget_sec,
             progress_callback=progress_callback,
             _run_store=run_store,
@@ -1344,6 +1652,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--simulate", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--no-persist", action="store_true")
+    parser.add_argument(
+        "--instagram-opencli",
+        action="store_true",
+        help="Use the local OpenCLI/Chrome Instagram session, with public-web fallback",
+    )
+    parser.add_argument(
+        "--ego-browser-fallback",
+        action="store_true",
+        help="Use EgoLite's real browser only when public discovery returns too few candidates",
+    )
     parser.add_argument("--creator-type", action="append", choices=CREATOR_TYPES, default=[])
     parser.add_argument("--creator-age", choices=["18-24", "25-34", "35-44", "45-54", "55+"], default="")
     parser.add_argument("--audience-age", choices=["18-24", "25-34", "35-44", "45-54", "55+"], default="")
@@ -1383,6 +1701,8 @@ def main(argv: list[str] | None = None) -> int:
             "follower_max": args.follower_max,
             "mode": args.targeting_mode,
         },
+        use_opencli_instagram=args.instagram_opencli,
+        use_ego_browser_fallback=args.ego_browser_fallback,
         search_time_budget_sec=args.search_time_budget,
     )
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))

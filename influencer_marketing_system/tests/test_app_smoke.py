@@ -69,12 +69,16 @@ def test_execute_team_quick_search_forwards_budget_and_progress(tmp_path, monkey
         market="Global",
         topic="urban cycling",
         max_queries=4,
+        use_opencli_instagram=True,
+        use_ego_browser_fallback=True,
         search_time_budget_sec=33,
         progress_callback=progress_callback,
     )
 
     assert result["run_id"] == "test-run"
     assert captured["search_time_budget_sec"] == 33
+    assert captured["use_opencli_instagram"] is True
+    assert captured["use_ego_browser_fallback"] is True
     assert captured["progress_callback"] is progress_callback
 
 
@@ -313,8 +317,8 @@ def test_last30days_status_cards_show_optional_runtime_and_public_social_search(
             "runtime_ready": False,
             "available_sources": ["reddit", "youtube", "grounding"],
             "unavailable_sources": {
-                "instagram": "ScrapeCreators key missing",
-                "tiktok": "ScrapeCreators key missing",
+                "instagram": "Handled by Find KOLs via OpenCLI/public web",
+                "tiktok": "Handled by Find KOLs via public web",
             },
             "summary": {
                 "exists": True,

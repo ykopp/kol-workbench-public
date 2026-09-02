@@ -23,8 +23,8 @@ def test_workflow_navigation_groups_cover_every_existing_page():
     assert not at.exception
     assert at.sidebar.radio[1].label == "Workflow"
     assert at.sidebar.radio[1].options == list(app._WORKFLOW_PAGES)
-    assert at.segmented_control[0].label == "View"
-    assert at.segmented_control[0].options == ["Find KOLs", "Evidence review", "Creator library"]
+    view = next(widget for widget in at.radio if widget.label == "View")
+    assert view.options == ["Find KOLs", "Evidence review", "Creator library"]
 
 
 def test_workflow_navigation_opens_analysis_subnavigation():
@@ -34,7 +34,7 @@ def test_workflow_navigation_opens_analysis_subnavigation():
     at.run()
 
     assert not at.exception
-    view = next(widget for widget in at.segmented_control if widget.label == "View")
+    view = next(widget for widget in at.radio if widget.label == "View")
     assert view.options == [
         "Overview",
         "Recommendations",
@@ -48,12 +48,12 @@ def test_similar_creator_page_exposes_link_quality_pool_and_existing_pool_modes(
     at = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
     at.sidebar.radio[1].set_value("Analysis & recommendations")
     at.run()
-    view = next(widget for widget in at.segmented_control if widget.label == "View")
+    view = next(widget for widget in at.radio if widget.label == "View")
     view.set_value("Similar creators")
     at.run()
 
     assert not at.exception
-    mode = next(widget for widget in at.segmented_control if widget.label == "Discovery mode")
+    mode = next(widget for widget in at.radio if widget.label == "Discovery mode")
     assert mode.options == ["KOL link", "Quality pool", "Compare current pool"]
     assert mode.value == "KOL link"
     assert {widget.label for widget in at.text_input} >= {

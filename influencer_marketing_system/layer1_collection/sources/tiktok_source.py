@@ -3,15 +3,7 @@
 Uses public-web discovery for search and yt-dlp for known-profile content fetches.
 """
 
-import sys
-
-from pathlib import Path
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-
+import hashlib
 import json
 import re
 import subprocess
@@ -195,7 +187,7 @@ def _parse_tiktok_page(url: str) -> Optional[ContentMetric]:
             creator_handle = mm.group(1)
 
         return ContentMetric(
-            content_id=f"tt_{hash(url) & 0x7FFFFFFF:08x}",
+            content_id=f"tt_{hashlib.sha256(url.encode('utf-8')).hexdigest()[:12]}",
             creator_id=f"tt_{creator_handle}",
             title=title or "TikTok video",
             url=normalize_url(url),

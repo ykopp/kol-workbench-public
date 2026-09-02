@@ -60,7 +60,12 @@ ARCTIC_SHIFT_BASE_URL = "https://arctic-shift.photon-reddit.com/api"
 DEFAULT_DAYS = 7
 
 _LAST_COLLECTION_STATUS = {}
-_COLLECTION_DIAGNOSTICS = {"arctic_errors": [], "successful_attempts": 0}
+_COLLECTION_DIAGNOSTICS = {
+    "arctic_errors": [],
+    "successful_attempts": 0,
+    "rate_limited": False,
+    "budget_exhausted": False,
+}
 
 
 # ── Connectivity check ─────────────────────────────────────
@@ -180,7 +185,7 @@ def arctic_post_to_child(post):
     return {"data": post}
 
 
-def search_arctic_shift_posts(subreddit, query, field="title", limit=10, timeout=20):
+def search_arctic_shift_posts(subreddit, query, field="query", limit=10, timeout=12):
     params = {
         "subreddit": subreddit, field: query,
         "limit": min(limit, 100), "sort": "desc",
@@ -191,6 +196,10 @@ def search_arctic_shift_posts(subreddit, query, field="title", limit=10, timeout
             url, headers={"User-Agent": "LumosSentimentBot/1.0 ArcticShift"},
             timeout=timeout,
         )
+        if resp.status_code == 429:
+            _COLLECTION_DIAGNOSTICS["rate_limited"] = True
+            _COLLECTION_DIAGNOSTICS["arctic_errors"].append("Arctic Shift rate limited (HTTP 429)")
+            return []
         resp.raise_for_status()
         payload = resp.json()
         if payload.get("error"):
@@ -208,7 +217,7 @@ def search_arctic_shift_posts(subreddit, query, field="title", limit=10, timeout
         return []
 
 
-def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=None):
+def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=None, deadline=None):
     print(f"[Arctic Shift] Starting Reddit fallback ({reason})")
     run_id = run_id or make_run_id()
     all_mentions = []
@@ -220,6 +229,12 @@ def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=
     kids_subreddits = ["Parenting", "daddit", "bicycling"]
 
     for subreddit in SUBREDDITS:
+        if deadline is not None and time.monotonic() >= deadline:
+            _COLLECTION_DIAGNOSTICS["budget_exhausted"] = True
+            _COLLECTION_DIAGNOSTICS["arctic_errors"].append("Reddit collection time budget exhausted")
+            break
+        if _COLLECTION_DIAGNOSTICS.get("rate_limited"):
+            break
         # Use only title field to reduce requests by 50%, skip selftext
         queries_to_check = SEARCH_QUERIES
         if subreddit in kids_subreddits:
@@ -231,9 +246,14 @@ def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=
         print(f"  [ARCTIC] Searching r/{subreddit}...")
         for scope, keywords in queries_to_check.items():
             for keyword in keywords[:2]:  # Top 2 keywords per group
+                remaining = deadline - time.monotonic() if deadline is not None else 12
+                if remaining <= 0:
+                    _COLLECTION_DIAGNOSTICS["budget_exhausted"] = True
+                    break
                 posts = search_arctic_shift_posts(
-                    subreddit=subreddit, query=keyword, field="title",
+                    subreddit=subreddit, query=keyword, field="query",
                     limit=per_query_limit,
+                    timeout=max(1, min(12, remaining)),
                 )
                 for post in posts:
                     post_id = post.get("id") or post.get("permalink")
@@ -247,7 +267,12 @@ def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=
                     mention["confidence"] = "medium"
                     mention["collector"] = "arctic_shift"
                     all_mentions.append(mention)
-                time.sleep(delay)
+                if _COLLECTION_DIAGNOSTICS.get("rate_limited"):
+                    break
+                if deadline is None or time.monotonic() + delay < deadline:
+                    time.sleep(delay)
+            if _COLLECTION_DIAGNOSTICS.get("rate_limited") or _COLLECTION_DIAGNOSTICS.get("budget_exhausted"):
+                break
 
     out_path = base_dir / "data" / "raw" / f"{run_id}_reddit_arctic_shift.jsonl"
     save_jsonl(all_mentions, out_path)
@@ -257,7 +282,7 @@ def collect_arctic_shift(base_dir, reason="fallback", days=DEFAULT_DAYS, run_id=
 
 # ── Unauthenticated Fallback ────────────────────────────────
 
-def collect_unauthenticated(base_dir, user_agent, days=DEFAULT_DAYS, run_id=None):
+def collect_unauthenticated(base_dir, user_agent, days=DEFAULT_DAYS, run_id=None, deadline=None):
     """Fallback: unauthenticated .json access with per-subreddit dedup."""
     run_id = run_id or make_run_id()
     all_mentions = []
@@ -266,20 +291,36 @@ def collect_unauthenticated(base_dir, user_agent, days=DEFAULT_DAYS, run_id=None
     consecutive_failures = 0
 
     for subreddit in SUBREDDITS:
+        if deadline is not None and time.monotonic() >= deadline:
+            _COLLECTION_DIAGNOSTICS["budget_exhausted"] = True
+            break
         if consecutive_failures >= 2:
             print(f"  [SKIP] Too many failures, stopping unauth collection")
             break
         print(f"  [UNAUTH] Searching r/{subreddit}...")
         for scope, keywords in SEARCH_QUERIES.items():
             for keyword in keywords[:2]:
+                remaining = deadline - time.monotonic() if deadline is not None else 10
+                if remaining <= 0:
+                    _COLLECTION_DIAGNOSTICS["budget_exhausted"] = True
+                    break
                 url = f"https://www.reddit.com/r/{subreddit}/search.json"
                 params = {"q": keyword, "restrict_sr": "on", "sort": "new", "t": "week", "limit": 25}
                 try:
-                    resp = requests.get(url, headers=headers, params=params, timeout=10)
+                    resp = requests.get(
+                        url,
+                        headers=headers,
+                        params=params,
+                        timeout=max(1, min(10, remaining)),
+                    )
                     if resp.status_code == 429:
-                        print("    Rate limited. Waiting 60s...")
-                        time.sleep(60)
-                        continue
+                        retry_after = min(float(resp.headers.get("Retry-After", "1") or 1), 3.0)
+                        _COLLECTION_DIAGNOSTICS["rate_limited"] = True
+                        _COLLECTION_DIAGNOSTICS["arctic_errors"].append(
+                            f"Unauthenticated Reddit rate limited (retry-after {retry_after:g}s)"
+                        )
+                        print("    [RATE LIMITED] Stopping unauthenticated fallback")
+                        break
                     resp.raise_for_status()
                     children = resp.json().get("data", {}).get("children", [])
                     consecutive_failures = 0
@@ -312,8 +353,12 @@ def collect_unauthenticated(base_dir, user_agent, days=DEFAULT_DAYS, run_id=None
                     _COLLECTION_DIAGNOSTICS["arctic_errors"].append(f"Unauthenticated Reddit: {e}")
                     print(f"    [ERROR] r/{subreddit} '{keyword}': {e}", file=sys.stderr)
                     consecutive_failures += 1
-                time.sleep(6)
-            time.sleep(6)
+                if _COLLECTION_DIAGNOSTICS.get("rate_limited"):
+                    break
+                if deadline is None or time.monotonic() + 0.25 < deadline:
+                    time.sleep(0.25)
+            if _COLLECTION_DIAGNOSTICS.get("rate_limited") or _COLLECTION_DIAGNOSTICS.get("budget_exhausted"):
+                break
 
     out_path = base_dir / "data" / "raw" / f"{run_id}_reddit.jsonl"
     save_jsonl(all_mentions, out_path)
@@ -395,7 +440,14 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
         "attempts": [], "status": "running", "fresh_count": 0,
         "last_success_at": None, "error": None,
     }
-    _COLLECTION_DIAGNOSTICS = {"arctic_errors": [], "successful_attempts": 0}
+    _COLLECTION_DIAGNOSTICS = {
+        "arctic_errors": [],
+        "successful_attempts": 0,
+        "rate_limited": False,
+        "budget_exhausted": False,
+    }
+    collection_budget = max(5.0, float(os.environ.get("REDDIT_COLLECTION_BUDGET_SECONDS", "35")))
+    deadline = time.monotonic() + collection_budget
     print(f"[Reddit Collector] Run ID: {run_id}")
     print("[Reddit Collector] Primary: Arctic Shift public archive")
     print("[Reddit Collector] Note: Reddit OAuth v1 API apps are no longer available for new accounts.")
@@ -404,7 +456,13 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
     try:
         _LAST_COLLECTION_STATUS["attempts"].append({"method": "arctic_shift"})
         errors_before = len(_COLLECTION_DIAGNOSTICS["arctic_errors"])
-        mentions = collect_arctic_shift(base_dir, reason="primary", days=days, run_id=run_id)
+        mentions = collect_arctic_shift(
+            base_dir,
+            reason="primary",
+            days=days,
+            run_id=run_id,
+            deadline=deadline,
+        )
         had_errors = len(_COLLECTION_DIAGNOSTICS["arctic_errors"]) > errors_before
         if not had_errors:
             _COLLECTION_DIAGNOSTICS["successful_attempts"] += 1
@@ -424,12 +482,24 @@ def collect(base_dir, days=DEFAULT_DAYS, run_id=None):
         print(f"[Reddit Collector] Arctic Shift failed: {e}")
 
     # Fallback: unauthenticated .json
+    if time.monotonic() >= deadline:
+        _LAST_COLLECTION_STATUS.update(
+            status="failed",
+            error="Reddit collection time budget exhausted before fallback",
+        )
+        return []
     print("[Reddit Collector] Falling back to unauthenticated .json access...")
     user_agent = "LumosSentimentBot/1.0"
     try:
         _LAST_COLLECTION_STATUS["attempts"].append({"method": "reddit_unauthenticated"})
         errors_before = len(_COLLECTION_DIAGNOSTICS["arctic_errors"])
-        mentions = collect_unauthenticated(base_dir, user_agent, days=days, run_id=run_id)
+        mentions = collect_unauthenticated(
+            base_dir,
+            user_agent,
+            days=days,
+            run_id=run_id,
+            deadline=deadline,
+        )
         had_errors = len(_COLLECTION_DIAGNOSTICS["arctic_errors"]) > errors_before
         if not had_errors:
             _COLLECTION_DIAGNOSTICS["successful_attempts"] += 1

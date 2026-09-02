@@ -1,6 +1,6 @@
 # KOL Workbench Runbook
 
-This runbook covers the current L1 -> L2 -> L3 workflow, free Instagram/TikTok public-web discovery, and the artifacts to inspect before using results for outreach decisions.
+This runbook covers the current L1 -> L2 -> L3 workflow, free Instagram/TikTok public-web discovery, optional OpenCLI Instagram enrichment, and the artifacts to inspect before using results for outreach decisions.
 
 Public discovery results first enter `processed/discovery_candidates.tsv`. Review them in `Find & review > Evidence review` and record one of four lifecycle states: `pending`, `needs_evidence`, `approved`, or `rejected`. Approval moves records into the historical library and canonical `processed/creator_profiles.tsv`; L2/L3 intentionally ignore every unapproved discovery row. Review reasons and reviewer metadata are retained in the candidate table and append-only `processed/discovery_review_events.jsonl`.
 
@@ -210,6 +210,63 @@ The current free Instagram path is not full Instagram internal search. It combin
 - optional Instaloader enrichment
 - optional logged-in Playwright session enrichment
 
+The team-facing `Find KOLs` page also supports an optional Agent Reach/OpenCLI
+path. It uses the existing local Chrome Instagram session and falls back to
+public web search. It does not copy cookies, credentials, or a browser profile
+into this repository.
+
+Run the bounded team search with OpenCLI enabled:
+
+```bash
+python3 -m influencer_marketing_system.scripts.team_quickstart \
+  --platform instagram \
+  --market "North America" \
+  --topic "urban cycling, e-bike safety" \
+  --instagram-opencli
+```
+
+The same option is exposed as `Use local Instagram login (OpenCLI)` under
+`Find KOLs > Search depth`. If the executable is missing, the switch is disabled.
+If account search, authentication, rate limits, or response parsing fail, the
+run records a partial source failure and keeps available public-web results.
+
+OpenCLI profile rows can supply display name, bio, follower count, and post
+count. Recent-feed rows can support topic and account-type review, but the
+current output does not expose a canonical post URL. They therefore never
+become `ContentMetric` rows or clickable content evidence.
+
+When public search and OpenCLI return too few profiles, `Find KOLs` can use the
+optional EgoLite real-browser fallback. Enable `Use EgoLite browser fallback`
+or add `--ego-browser-fallback` to `team_quickstart`. The fallback runs in an
+isolated browser task, extracts strict Instagram/TikTok result URLs, and closes
+its temporary tabs. It does not save cookies or browser profiles in this repo.
+
+EgoLite statuses are written under `diagnostics.ego_browser`:
+
+- `ok`: browser results were parsed
+- `no_results`: browser completed with no matching platform rows
+- `captcha`: manual browser verification is required
+- `user_control_required`: the user currently owns the EgoLite task space
+- `timeout`: the browser subprocess exceeded its hard budget
+- `unavailable`: EgoLite is not installed
+
+These states are source outcomes, not creator-performance evidence.
+
+The browser fallback uses a relaxed query after the structured search
+underperforms, but still requires topic text in the returned title or snippet.
+For Instagram/TikTok content URLs, the visible SERP author is mapped to a
+canonical profile while the original post remains the evidence link. Brand,
+retailer, media, and organization signals continue through the account
+classifier; unresolved identities stay in the review queue.
+
+## Optional Scrapling Social Probes
+
+The PR/social monitor does not run Scrapling by default. These probes are
+diagnostic only and do not become scored mentions. Enable them manually with
+`--social-scraping`; the subprocess is terminated after
+`SCRAPLING_SOCIAL_BUDGET_SECONDS` (20 seconds by default). A timeout is reported
+as a partial stage rather than an empty result.
+
 Run public web discovery inside L1:
 
 ```bash
@@ -294,7 +351,21 @@ Use `instagram_discovery_query_diagnostics.csv` to explain low candidate counts:
 - `search_result_count`: search results found for the query
 - `candidate_key_count`: usable candidate handles parsed from those results
 - `status`: query status
+- `error_code`: `captcha`, `rate_limited`, `timeout`, or provider error when applicable
 - `error`: search or parser error, if any
+
+For `Find KOLs`, inspect the run-specific
+`data/reports/team_shortlists/*_diagnostics.json` file. The
+`diagnostics.instagram_opencli` section distinguishes:
+
+- `schema_drift_or_login_response`: the command returned HTML or an unexpected response
+- `auth_required`: the local Instagram session needs login
+- `rate_limited`: Instagram throttled the request
+- `timeout`: the bounded OpenCLI command exceeded its budget
+- `unavailable`: OpenCLI is not installed
+
+These states mean the source is incomplete. They must not be interpreted as a
+verified zero-result search.
 
 ## TikTok Public-Web Discovery
 

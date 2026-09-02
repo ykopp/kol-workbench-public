@@ -135,7 +135,22 @@ def extract_handle(url: str, platform: str) -> str:
         return m.group(1) if m else ""
     if platform == "instagram":
         m = re.search(r"instagram\.com/([A-Za-z0-9._-]+)/?", url)
-        if m and m.group(1).lower() not in ("reel", "p", "tv", "explore"):
+        if m and m.group(1).lower() not in {
+            "about",
+            "accounts",
+            "developer",
+            "direct",
+            "directory",
+            "explore",
+            "legal",
+            "p",
+            "privacy",
+            "reel",
+            "reels",
+            "stories",
+            "terms",
+            "tv",
+        }:
             return m.group(1)
     return ""
 

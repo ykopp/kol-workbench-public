@@ -2,7 +2,7 @@
 
 KOL Workbench 是一个供个人和小团队本地使用的 KOL 研究工作台，覆盖候选发现、证据审核、相似创作者搜索、合作评分、推荐建议和公开社媒监控。
 
-系统默认使用免费公开网页数据，不要求平台 API，也不需要登录 Instagram、TikTok 或 YouTube。公开搜索适合建立可复核的候选名单，不等同于平台官方全量数据库。
+系统默认使用免费公开网页数据，不要求平台 API，也不强制登录 Instagram、TikTok 或 YouTube。OpenCLI 可补充 Instagram 登录态信号；EgoLite 可在普通搜索被限流、验证或召回不足时使用隔离的真实浏览器兜底。两者都是可选增强，登录态不会写入项目。公开搜索适合建立可复核的候选名单，不等同于平台官方全量数据库。
 
 - 支持平台：YouTube、Instagram、TikTok
 - 辅助监控：YouTube、Reddit、公开网页
@@ -18,8 +18,10 @@ KOL Workbench 是一个供个人和小团队本地使用的 KOL 研究工作台�
 - Python 3.11 或更高版本
 - Git
 - 可访问 GitHub 的网络
+- 可选：OpenCLI + Chrome 扩展，用于 Instagram 登录态增强
+- 可选：[EgoLite](https://lite.ego.app/)，用于 Instagram/TikTok 真实浏览器兜底
 
-不需要额外安装桌面应用程序。
+基础流程不需要额外安装桌面应用程序。
 
 ### 2. 获取项目
 
@@ -52,11 +54,18 @@ cd kol-workbench-public
 2. 选择 YouTube、Instagram 或 TikTok。
 3. 填写目标市场和产品、内容或创作者主题。
 4. 在 `Target profile` 中按需设置创作者类型、年龄、受众、语言、兴趣和粉丝区间。
-5. 点击 `Find KOLs`。
-6. 检查证据链接、账号类型、缺失字段和匹配置信度。
-7. 下载 CSV/TSV，或将候选送入 `Evidence review`。
+5. 如果已安装 OpenCLI，可开启 Instagram 登录态增强；如果已安装 EgoLite，可开启浏览器兜底。
+6. 点击 `Find KOLs`。
+7. 检查证据链接、账号类型、缺失字段和匹配置信度。
+8. 下载 CSV/TSV，或将候选送入 `Evidence review`。
 
 默认搜索免费公开网页，并将相同条件缓存 24 小时，减少重复访问和搜索限流。`Offline demo` 会生成可下载的虚构名单，适合培训和流程测试，不可用于真实联络。
+
+OpenCLI 是可选增强，不是硬依赖。它读取现有 Chrome 登录会话，不要求在本项目中填写账号、密码或 Cookie；OpenCLI 不可用、登录失效、限流或返回结构异常时，运行会标为 `partial` 并继续使用公共网页结果。OpenCLI 当前返回的近期帖子行没有稳定帖子 URL，因此只能帮助判断主题与账号类型，不会被当成可点击的内容证据。
+
+EgoLite 也是可选增强，不需要 API。只有普通公开搜索返回过少结果时才会启动隔离浏览器任务；浏览器结果仍需经过平台域名、主题、账号类型和证据审核。遇到 CAPTCHA 或登录确认时，系统会明确显示 `captcha` / `user_control_required`，不会把它解释成真实零结果。
+
+`last30days` 继续用于 Reddit、YouTube 和公开网页的近 30 天信号；Instagram 由 `Find KOLs` 的 OpenCLI/公共网页路径负责，TikTok 由公共网页路径负责。
 
 ## 核心工作流
 
@@ -141,9 +150,9 @@ KOL 主名单只保留已有公开证据确认的个人创作者。`unknown` 账
 | 平台 | 默认免费来源 | 适合用途 | 主要限制 |
 | --- | --- | --- | --- |
 | YouTube | `yt-dlp` 公开视频搜索；超时后降级到公开网页 | 频道发现、视频证据、公开订阅量补充 | 不是 YouTube 官方完整索引 |
-| Instagram | 公开搜索结果页与 `ddgs` | 主页线索、公开内容证据 | 登录后内容、私密账号、地域限制可能不可见 |
-| TikTok | 公开搜索结果页与 `ddgs` | 作者身份、视频证据、主题发现 | 页面反爬、地区和搜索引擎收录会影响覆盖 |
-| Reddit | 公开接口或可选 OAuth | 话题和口碑监控 | 不作为 KOL 粉丝与受众数据源 |
+| Instagram | 公开搜索与 `ddgs`；可选 OpenCLI、EgoLite | 主页线索、公开内容证据、主页粉丝量和近期主题信号 | 不是官方完整索引；浏览器结果仍需人工核验 |
+| TikTok | 公开搜索与 `ddgs`；可选 EgoLite | 作者身份、视频证据、主题发现 | 页面反爬、地区和搜索引擎收录会影响覆盖 |
+| Reddit | Arctic Shift `query` 搜索或可选 OAuth | 话题和口碑监控 | 公开服务可能限流，不作为 KOL 粉丝与受众数据源 |
 | 公开网页 | 搜索引擎或可选 Firecrawl | PR、媒体提及和跨平台证据 | 结果依赖网页收录和来源质量 |
 
 系统遵循以下原则：
@@ -156,6 +165,8 @@ KOL 主名单只保留已有公开证据确认的个人创作者。`unknown` 账
 - 年龄、受众和地域不能从头像、姓名或刻板印象推断。
 - 新候选必须先审核，再进入分析和合作建议。
 - 免费公开搜索适合可信初筛，不适合自动决定预算或替代平台后台数据。
+- OpenCLI 登录态只在本机 Chrome/OpenCLI 中使用；项目不保存 Cookie 或凭据。
+- EgoLite 登录态只存在于其隔离浏览器空间；项目只接收公开结果 URL、标题和摘要。
 
 ## 可选增强配置
 
@@ -173,9 +184,40 @@ cp .env.example .env
 | `FIRECRAWL_API_URL` | Firecrawl 自托管实例 | 否 |
 | `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | Reddit OAuth | 否 |
 | `LAST30DAYS_SCRIPT` / `LAST30DAYS_PYTHON` | 本机 last30days 适配器 | 否 |
-| `YOUTUBE_API_KEY` | 预留给团队自行扩展 YouTube Data API | 否，当前首页不读取 |
+| `YOUTUBE_API_KEY` | 提高 PR 与社媒监控中的 YouTube 采集能力 | 否，Find KOLs 不要求 |
 
 `.env`、数据库、浏览器状态、搜索结果、导出、报告和真实业务数据默认被 Git 忽略。不要提交 API key、token、cookie、浏览器 profile、真实联系方式或本机绝对路径。
+
+### 可选 OpenCLI Instagram 增强
+
+先在本机完成 OpenCLI 与 Chrome 扩展连接，并在 Chrome 登录 Instagram。之后：
+
+- Web 界面：选择 Instagram，在 `Search depth` 开启 `Use local Instagram login (OpenCLI)`。
+- 命令行：给团队快速搜索命令增加 `--instagram-opencli`。
+
+```bash
+python3 -m influencer_marketing_system.scripts.team_quickstart \
+  --platform instagram \
+  --market "North America" \
+  --topic "urban cycling, e-bike safety" \
+  --instagram-opencli
+```
+
+诊断文件会分别记录 OpenCLI 与公共网页的状态。`schema_drift_or_login_response`、`auth_required`、`rate_limited` 和 `timeout` 都表示来源未完整工作，不表示真实搜索结果为零。
+
+### 可选 EgoLite 浏览器兜底
+
+从 [EgoLite 官网](https://lite.ego.app/) 安装并完成一次浏览器初始化。随后在 `Find KOLs > Search depth` 开启 `Use EgoLite browser fallback`，或在命令行增加：
+
+```bash
+python3 -m influencer_marketing_system.scripts.team_quickstart \
+  --platform instagram \
+  --market "North America" \
+  --topic "urban cycling, e-bike safety" \
+  --ego-browser-fallback
+```
+
+EgoLite 仅在公开来源候选不足时运行，执行完成后关闭临时标签页。它不是绕过 CAPTCHA 的工具；需要人工确认时应在 EgoLite 中完成验证后重新手动触发搜索。
 
 ## 一键更新
 
@@ -238,6 +280,11 @@ python -m influencer_marketing_system.layer3_outreach.pipeline
 ```bash
 python sentiment_monitor/scripts/run_pipeline.py weekly --days 7 --web-source auto
 ```
+
+Instagram/TikTok 的 Scrapling 页面探测默认关闭，因为它目前只生成诊断信号，
+不会进入评分数据，并且在反爬页面上可能较慢。只有排障时才显式增加
+`--social-scraping`；该步骤在独立进程中运行，并受
+`SCRAPLING_SOCIAL_BUDGET_SECONDS` 硬限制。
 
 更多搜索参数、导入格式和数据文件说明见 [RUNBOOK.md](influencer_marketing_system/RUNBOOK.md)。
 

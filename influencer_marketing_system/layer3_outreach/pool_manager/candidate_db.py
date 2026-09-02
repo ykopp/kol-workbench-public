@@ -276,8 +276,8 @@ class CandidateDB:
             if not stale_ids:
                 return 0
             placeholders = ", ".join("?" for _ in stale_ids)
-            conn.execute(f"DELETE FROM candidates WHERE creator_id IN ({placeholders})", stale_ids)
             conn.execute(f"DELETE FROM status_history WHERE creator_id IN ({placeholders})", stale_ids)
+            conn.execute(f"DELETE FROM candidates WHERE creator_id IN ({placeholders})", stale_ids)
             conn.commit()
             return len(stale_ids)
         finally:

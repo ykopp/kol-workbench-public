@@ -14,6 +14,9 @@ Architecture:
 
 import argparse
 import json
+import os
+import signal
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -143,7 +146,12 @@ def _pipeline_status(sources, stages):
     degraded_stages = any(
         status.get("status") in ("failed", "partial") for status in stages.values()
     )
-    return ("partial", 0) if degraded_sources or degraded_stages else ("success", 0)
+    if sources and all(
+        status.get("status") in ("failed", "skipped", "unavailable")
+        for status in sources.values()
+    ):
+        return "failed", 2
+    return ("partial", 2) if degraded_sources or degraded_stages else ("success", 0)
 
 
 def write_run_summary(base_dir, run_id, mode, days, sources, now=None, stages=None):
@@ -197,7 +205,81 @@ def run_persist(base_dir, scored_result, mode):
         return {"status": "failed", "error": str(e)}
 
 
-def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, run_id=None, write_summary_file=True, now=None):
+def run_scrapling_social(base_dir, enabled=False, timeout_sec=20):
+    """Run optional social-page probes in an isolated, killable process."""
+    if not enabled:
+        return [], {"status": "skipped", "error": "disabled by default"}
+    if not SCRAPLING_AVAILABLE:
+        return [], {"status": "unavailable", "error": "Scrapling is not installed"}
+
+    marker = "__SCRAPLING_SOCIAL_JSON__"
+    worker = f"""
+import json
+from scrapling_fetcher import ScraplingFetcher
+targets = {{
+    "instagram": ["https://www.instagram.com/explore/tags/lumoshelmet/"],
+    "tiktok": ["https://www.tiktok.com/search?q=lumos%20helmet"],
+}}
+rows = []
+fetcher = ScraplingFetcher(output_dir={json.dumps(str(Path(base_dir) / 'data' / 'scrapling_output'))})
+for platform, urls in targets.items():
+    for url in urls:
+        result = fetcher.fetch(url)
+        rows.append({{"platform": platform, "url": url, "success": bool(result.get("success")), "error": result.get("error")}})
+print({json.dumps(marker)} + json.dumps(rows))
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", worker],
+        cwd=Path(__file__).resolve().parent,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=max(3.0, float(timeout_sec)))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            process.kill()
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+            process.communicate()
+        return [], {
+            "status": "partial",
+            "error": f"Scrapling social probes exceeded {float(timeout_sec):.0f}s budget",
+        }
+
+    payload = None
+    for line in reversed(f"{stdout}\n{stderr}".splitlines()):
+        if marker not in line:
+            continue
+        try:
+            payload = json.loads(line.split(marker, 1)[1])
+        except json.JSONDecodeError:
+            payload = None
+        break
+    if not isinstance(payload, list):
+        return [], {
+            "status": "failed",
+            "error": (stderr or stdout or "Scrapling returned no structured result")[-300:],
+        }
+    success_count = sum(bool(row.get("success")) for row in payload if isinstance(row, dict))
+    return payload, {
+        "status": "success" if success_count == len(payload) and payload else "partial",
+        "success_count": success_count,
+        "attempted_count": len(payload),
+        "error": None if success_count == len(payload) and payload else "one or more social probes failed",
+    }
+
+
+def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, run_id=None, write_summary_file=True, now=None, social_scraping=False):
     log("=" * 60, "WEEKLY")
     log("Starting weekly sentiment insight pipeline (v6)", "WEEKLY")
     log(f"Phase: SQLite={'on' if SQLITE_AVAILABLE else 'off'} "
@@ -208,30 +290,20 @@ def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, ru
     window_now = now or datetime.now(timezone.utc)
     sources = collect_sources(base_dir, run_id, days, web_source, search_results_file)
 
-    # Step 4: Scrapling (best-effort)
-    log("Step: Scrapling social discovery (Phase 4)", "COLLECT")
-    scrapling_results = []
-    if SCRAPLING_AVAILABLE:
-        try:
-            from scrapling_fetcher import ScraplingFetcher
-            platforms = {
-                "instagram": ["https://www.instagram.com/explore/tags/lumoshelmet/"],
-                "tiktok": ["https://www.tiktok.com/search?q=lumos%20helmet"],
-            }
-            fetcher = ScraplingFetcher()
-            for platform, urls in platforms.items():
-                for url in urls:
-                    result = fetcher.fetch(url)
-                    if result:
-                        scrapling_results.append({"platform": platform, "url": url, "success": result.get("success")})
-        except Exception as e:
-            log(f"  Scrapling failed: {e}", "SCRP")
-    else:
-        log("  Scrapling not available - skipped", "SCRP")
+    # Step 4: Scrapling is opt-in because these probes are slow, anti-bot prone,
+    # and currently diagnostic only; they do not enter the scored mention set.
+    log("Step: optional Scrapling social probes", "COLLECT")
+    scrapling_results, scrapling_stage = run_scrapling_social(
+        base_dir,
+        enabled=social_scraping,
+        timeout_sec=float(os.environ.get("SCRAPLING_SOCIAL_BUDGET_SECONDS", "20")),
+    )
+    if scrapling_stage["status"] != "success":
+        log(f"  Scrapling {scrapling_stage['status']}: {scrapling_stage.get('error')}", "SCRP")
 
     # Step 5: Score
     log("Step: Scoring all mentions", "SCORE")
-    stages = {}
+    stages = {"social_scraping": scrapling_stage}
     scored = {"total": 0, "mentions": [], "run_id": run_id}
     try:
         scored = score_and_save(base_dir, days=days, now=window_now, run_id=run_id)
@@ -266,7 +338,7 @@ def run_weekly(base_dir, days=7, web_source="auto", search_results_file=None, ru
         log("Post-processing: Crawl4AI deep enhancement", "C4AI")
         processed_dir = base_dir / "data" / "processed"
         all_urls = []
-        for f in sorted(processed_dir.glob("*_mentions_scored.jsonl")):
+        for f in sorted(processed_dir.glob(f"{run_id}_mentions_scored.jsonl")):
             with open(f) as fh:
                 for line in fh:
                     try:
@@ -577,7 +649,7 @@ def run_biweekly(base_dir, days=14, web_source="auto", search_results_file=None,
     }
 
 
-def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run_id=None, now=None):
+def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run_id=None, now=None, social_scraping=False):
     log("=" * 80, "FULL")
     log("STARTING COMPREHENSIVE ANALYSIS (manual trigger v6)", "FULL")
     log(f"SQLite={'on' if SQLITE_AVAILABLE else 'off'} "
@@ -590,23 +662,12 @@ def run_full(base_dir, days=30, web_source="auto", search_results_file=None, run
     sources = collect_sources(base_dir, run_id, days, web_source, search_results_file)
     stages = {}
 
-    # Scrapling
-    scrapling_results = []
-    if SCRAPLING_AVAILABLE:
-        try:
-            from scrapling_fetcher import ScraplingFetcher
-            platforms = {
-                "instagram": ["https://www.instagram.com/explore/tags/lumoshelmet/"],
-                "tiktok": ["https://www.tiktok.com/search?q=lumos%20helmet"],
-            }
-            fetcher = ScraplingFetcher()
-            for platform, urls in platforms.items():
-                for url in urls:
-                    r = fetcher.fetch(url)
-                    if r:
-                        scrapling_results.append(r)
-        except Exception as e:
-            log(f"  Scrapling failed: {e}", "SCRP")
+    scrapling_results, scrapling_stage = run_scrapling_social(
+        base_dir,
+        enabled=social_scraping,
+        timeout_sec=float(os.environ.get("SCRAPLING_SOCIAL_BUDGET_SECONDS", "20")),
+    )
+    stages["social_scraping"] = scrapling_stage
 
     # Scoring
     scored = {"total": 0, "mentions": [], "run_id": run_id}
@@ -742,6 +803,11 @@ def main():
     parser.add_argument("--base-dir", help="Sentiment monitor root directory; defaults to auto-detection.")
     parser.add_argument("--web-source", choices=("auto", "last30days", "file", "none"), default="auto")
     parser.add_argument("--search-results-file", help="JSON or JSONL search results for --web-source=file.")
+    parser.add_argument(
+        "--social-scraping",
+        action="store_true",
+        help="Opt in to bounded Instagram/TikTok Scrapling probes (diagnostic only).",
+    )
     args = parser.parse_args()
     if args.days is not None and args.days < 1:
         parser.error("--days must be at least 1")
@@ -770,13 +836,15 @@ def main():
         if phase == "competitor":
             result = phases[phase](base_dir, run_id=pipeline_run_id)
         else:
-            result = phases[phase](
-                base_dir,
-                days=args.days or default_days,
-                web_source=args.web_source,
-                search_results_file=args.search_results_file,
-                run_id=pipeline_run_id,
-            )
+            phase_kwargs = {
+                "days": args.days or default_days,
+                "web_source": args.web_source,
+                "search_results_file": args.search_results_file,
+                "run_id": pipeline_run_id,
+            }
+            if args.social_scraping and phase in {"weekly", "full"}:
+                phase_kwargs["social_scraping"] = True
+            result = phases[phase](base_dir, **phase_kwargs)
     except Exception as exc:
         log(f"Pipeline failed: {exc}", "MAIN")
         write_run_summary(

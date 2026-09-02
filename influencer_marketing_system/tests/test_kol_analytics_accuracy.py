@@ -47,6 +47,16 @@ def test_unknown_dates_do_not_invent_a_content_trend():
     assert result["performance_status"] == "limited"
 
 
+def test_unknown_followers_use_absolute_views_instead_of_invented_denominator():
+    profile = CreatorProfile(creator_id="unknown_followers", platform="instagram", followers=None)
+    content = [ContentMetric(views=1_000, likes=20)]
+
+    result = analyze_content_spread(profile, content)
+
+    assert result["dimensions"]["view_performance"] == 35
+    assert result["view_score_basis"] == "absolute_views_no_follower_count"
+
+
 def test_industry_topic_count_does_not_square_repeated_categories():
     trends = analyze_industry_trends(
         [{"content_categories": "smart helmet|smart helmet"}]

@@ -22,7 +22,11 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from influencer_marketing_system.shared.models import ContentMetric, CreatorProfile
 from .base import BaseDataSource
-from .live_web_kol_discovery import SUPPORTED_PUBLIC_WEB_PLATFORMS, build_social_search_queries
+from .live_web_kol_discovery import (
+    SUPPORTED_PUBLIC_WEB_PLATFORMS,
+    build_social_search_queries,
+    is_requested_platform_url,
+)
 from .skill_kol_discovery import DiscoveryEvidence, SkillKOLDiscoverySource
 
 
@@ -131,7 +135,7 @@ class FirecrawlKOLDiscoverySource(BaseDataSource):
             for result in results:
                 text = (
                     f"{result.get('title', '')} {result.get('description', '')} "
-                    f"{result.get('markdown', '')} {result.get('url', '')} {query}"
+                    f"{result.get('markdown', '')} {result.get('url', '')}"
                 )
                 evidence = self.evidence_parser._evidence_from_text(
                     text=text,
@@ -233,7 +237,7 @@ class FirecrawlKOLDiscoverySource(BaseDataSource):
                 or ""
             ).strip()
             markdown = str(row.get("markdown") or row.get("content") or "").strip()
-            if domain not in f"{url} {title} {description} {markdown}".lower():
+            if not is_requested_platform_url(url, platform):
                 continue
             normalized.append(
                 {

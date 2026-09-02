@@ -1,6 +1,5 @@
 import csv
 import sys
-import threading
 import time
 from types import SimpleNamespace
 
@@ -98,6 +97,33 @@ def test_account_classifier_accepts_person_name_but_not_topic_business_name():
 
     assert (person.account_type, person.kol_eligibility) == ("creator", "eligible")
     assert business.account_type != "creator"
+
+
+def test_account_classifier_does_not_treat_creator_program_as_a_person():
+    brand_program = classify_account(
+        name="TARRAN",
+        handle="tarranbikes",
+        evidence_text="Join the TARRAN Creator Program and create product videos.",
+    )
+    product_account = classify_account(
+        name="Lumos Helmet",
+        handle="lumos",
+        evidence_text="Instagram photos and videos from Lumos Helmet.",
+    )
+
+    assert (brand_program.account_type, brand_program.kol_eligibility) == ("brand", "excluded")
+    assert (product_account.account_type, product_account.kol_eligibility) == ("brand", "excluded")
+
+
+def test_account_classifier_accepts_motorbike_creator_display_name():
+    creator = classify_account(
+        name="Vishu Roy | Cycling/Motorbikes Creator",
+        handle="cycleriderroy",
+        evidence_text="Instagram photos and videos from Vishu Roy.",
+        allow_person_name=True,
+    )
+
+    assert (creator.account_type, creator.kol_eligibility) == ("creator", "eligible")
 
 
 def test_skill_discovery_extracts_instagram_handles_and_excludes_official_accounts(tmp_path):
@@ -234,9 +260,9 @@ def test_live_web_discovery_parses_public_search_results_and_reuses_filters(tmp_
         {
             "index": 1,
             "query": "site:instagram.com bike helmet",
-            "search_result_count": 2,
-            "candidate_key_count": 1,
-            "status": "ok",
+                "search_result_count": 2,
+                "candidate_key_count": 1,
+                "status": "ok",
         }
     ]
 
@@ -446,6 +472,40 @@ def test_firecrawl_discovery_skips_when_unconfigured(monkeypatch):
     assert "Firecrawl skipped" in source.last_summary["warnings"][0]
 
 
+def test_firecrawl_rejects_domain_mentions_outside_platform_url():
+    source = FirecrawlKOLDiscoverySource(api_key="test-key")
+
+    rows = source._normalize_results(
+        {
+            "data": [
+                {
+                    "url": "https://example.com/directory/city-rider",
+                    "title": "Instagram creator directory",
+                    "description": "Find city riders on instagram.com",
+                }
+            ]
+        },
+        platform="instagram",
+    )
+
+    assert rows == []
+
+
+def test_live_web_captcha_page_is_error_not_no_results(tmp_path):
+    source = LiveWebKOLDiscoverySource(
+        fetcher=lambda query: "<html><body>Verify you are human CAPTCHA</body></html>",
+        evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path),
+        use_ddgs=False,
+    )
+
+    assert source.discover_profiles(
+        platform="instagram",
+        queries=["site:instagram.com helmet creator"],
+    ) == []
+    assert source.last_query_diagnostics[0]["status"] == "error"
+    assert source.last_query_diagnostics[0]["error_code"] == "captcha"
+
+
 def test_discovery_cli_writes_diagnostics_for_search_result_file(tmp_path):
     kol_pr = tmp_path / "KOL_PR"
     kol_pr.mkdir()
@@ -620,7 +680,7 @@ def test_discovery_cli_writes_per_query_live_web_diagnostics(tmp_path, monkeypat
             "query": 'site:instagram.com "helmet"',
             "search_result_count": 0,
             "candidate_key_count": 0,
-            "status": "ok",
+            "status": "no_results",
         },
     ]
     with (data_root / "raw" / "instagram_discovery_query_diagnostics.csv").open(
@@ -870,13 +930,11 @@ def test_live_web_search_stops_between_queries_when_time_budget_is_exhausted(tmp
     assert "time budget exceeded" in source.last_query_diagnostics[-1]["error"].lower()
 
 
-def test_live_web_search_can_run_two_bounded_queries_in_parallel(tmp_path):
-    barrier = threading.Barrier(2, timeout=1)
+def test_live_web_search_finishes_queries_without_background_workers(tmp_path):
     calls = []
 
-    def synchronized_fetch(query):
+    def bounded_fetch(query):
         calls.append(query)
-        barrier.wait()
         handle = "firstcreator" if "first" in query else "secondcreator"
         return f"""
         <div class="result">
@@ -886,7 +944,7 @@ def test_live_web_search_can_run_two_bounded_queries_in_parallel(tmp_path):
         """
 
     source = LiveWebKOLDiscoverySource(
-        fetcher=synchronized_fetch,
+        fetcher=bounded_fetch,
         evidence_parser=SkillKOLDiscoverySource(kol_pr_dir=tmp_path / "KOL_PR"),
         use_ddgs=False,
     )

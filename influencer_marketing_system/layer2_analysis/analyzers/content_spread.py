@@ -43,9 +43,16 @@ def analyze_content_spread(
         avg_views = sum(views) / len(views)
         max_views = max(views)
         total_views = sum(views)
-        # Score based on avg views relative to follower count
-        follower_ratio = avg_views / max(profile.followers or 1000, 1)
-        view_score = min(follower_ratio * 100, 80)
+        if profile.followers and profile.followers > 0:
+            # Prefer reach efficiency when the public follower count is known.
+            follower_ratio = avg_views / profile.followers
+            view_score = min(follower_ratio * 100, 80)
+            view_score_basis = "follower_ratio"
+        else:
+            # An unknown follower count must not silently become a 1,000-follower
+            # creator. Use a conservative absolute-view benchmark instead.
+            view_score = _absolute_view_score(avg_views)
+            view_score_basis = "absolute_views_no_follower_count"
         # Bonus for high single videos
         if max_views > 100_000:
             view_score = min(view_score + 20, 100)
@@ -54,6 +61,7 @@ def analyze_content_spread(
         max_views = 0
         total_views = 0
         view_score = 0
+        view_score_basis = "no_view_evidence"
 
     # 2. Engagement rate scoring (35%)
     if ers:
@@ -127,8 +135,26 @@ def analyze_content_spread(
         "content_count": len(views),
         "performance_status": performance_status,
         "scoring_confidence": _performance_confidence(views, ers, dated_views),
+        "view_score_basis": view_score_basis,
         "notes": _generate_notes(avg_views, avg_er, view_trend, profile.followers or 0),
     }
+
+
+def _absolute_view_score(avg_views: float) -> float:
+    """Score observed reach conservatively when follower count is unknown."""
+    if avg_views >= 100_000:
+        return 90
+    if avg_views >= 50_000:
+        return 80
+    if avg_views >= 20_000:
+        return 70
+    if avg_views >= 10_000:
+        return 60
+    if avg_views >= 5_000:
+        return 50
+    if avg_views >= 1_000:
+        return 35
+    return 20
 
 
 def _calc_view_trend(views: List[int]) -> str:
@@ -222,5 +248,6 @@ def _empty_result() -> Dict[str, Any]:
         "content_count": 0,
         "performance_status": "unknown",
         "scoring_confidence": 0.0,
+        "view_score_basis": "no_view_evidence",
         "notes": "无内容证据，传播与互动表现未知",
     }

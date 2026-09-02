@@ -5,6 +5,7 @@ for detailed profile and content metrics collection.
 """
 
 
+import hashlib
 import json
 import re
 import subprocess
@@ -141,7 +142,11 @@ class YouTubeDataSource(BaseDataSource):
         content_urls: List[str],
     ) -> List[ContentMetric]:
         """Fetch detailed metrics for specific YouTube videos."""
-        return _fetch_youtube_videos(profile_url, len(content_urls))
+        if not content_urls:
+            return []
+        requested = {normalize_url(url) for url in content_urls if url}
+        fetched = _fetch_youtube_videos(profile_url, max(len(requested) * 3, len(requested)))
+        return [metric for metric in fetched if normalize_url(metric.url) in requested]
 
     def health_check(self) -> Dict[str, Any]:
         """Check if YouTube is accessible."""
@@ -347,7 +352,7 @@ def _fetch_youtube_videos(profile_url: str, max_items: int = 5) -> List[ContentM
             content_url = title_urls.get(title, "Unknown")
 
             metrics.append(ContentMetric(
-                content_id=f"yt_{hash(content_url) & 0x7FFFFFFF:08x}",
+                content_id=f"yt_{hashlib.sha256(content_url.encode('utf-8')).hexdigest()[:12]}",
                 creator_id="",
                 title=title,
                 url=content_url,

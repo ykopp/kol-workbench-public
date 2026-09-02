@@ -102,7 +102,7 @@ def test_partial_collector_state_is_preserved_in_pipeline_summary(tmp_path):
     )
 
     assert summary["status"] == "partial"
-    assert summary["exit_code"] == 0
+    assert summary["exit_code"] == 2
     assert summary["sources"]["reddit"]["status"] == "partial"
     assert "timed out" in summary["quality_warnings"][0]
 
@@ -215,3 +215,14 @@ def test_competitor_snapshot_returns_change_fields_and_meta_method(tmp_path):
         ads = competitor_monitor.search_facebook_ads("Brand", access_token="token")
     assert ads["method"] == "api"
     assert ads["_method"] == "api"
+def test_scrapling_social_is_opt_in_and_does_not_spawn_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        run_pipeline.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not spawn")),
+    )
+
+    rows, stage = run_pipeline.run_scrapling_social(tmp_path, enabled=False)
+
+    assert rows == []
+    assert stage["status"] == "skipped"

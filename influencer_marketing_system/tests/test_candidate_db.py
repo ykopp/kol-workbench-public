@@ -169,6 +169,21 @@ def test_remove_stale_candidates_only_removes_unworked_candidates(tmp_path):
     assert db.get("stale_contacted")["outreach_status"] == "contacted"
 
 
+def test_remove_stale_candidate_deletes_history_before_parent(tmp_path):
+    db = CandidateDB(db_path=tmp_path / "candidates.db")
+    db.upsert(_candidate(creator_id="stale", name="Stale"))
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO status_history (creator_id, old_status, new_status) VALUES (?, ?, ?)",
+            ("stale", "candidate", "candidate"),
+        )
+
+    assert db.remove_stale_candidates([], removable_statuses=["candidate"]) == 1
+    assert db.get("stale") is None
+    assert db.history("stale") == []
+
+
 def test_candidate_db_migrates_minimal_legacy_schema(tmp_path):
     db_path = tmp_path / "legacy_candidates.db"
     conn = sqlite3.connect(str(db_path))

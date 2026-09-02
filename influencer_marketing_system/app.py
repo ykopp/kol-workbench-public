@@ -794,18 +794,13 @@ def load_last30days_diagnostics(data_root: str | None = None) -> dict:
         "skill_path": str(skill_path or ""),
         "python": python_status,
         "available_sources": ["reddit", "youtube", "grounding"],
-        "unavailable_sources": {},
-        "scrapecreators_configured": bool(os.getenv("SCRAPECREATORS_API_KEY")),
+        "unavailable_sources": {
+            "instagram": "Handled by Find KOLs via OpenCLI/public web",
+            "tiktok": "Handled by Find KOLs via public web",
+        },
         "summary": summary,
         "load_error": "",
     }
-    if base["scrapecreators_configured"]:
-        base["available_sources"].extend(["instagram", "tiktok"])
-    else:
-        base["unavailable_sources"].update({
-            "instagram": "ScrapeCreators key missing",
-            "tiktok": "ScrapeCreators key missing",
-        })
 
     try:
         module = import_module("influencer_marketing_system.scripts.import_last30days_evidence")
@@ -832,17 +827,15 @@ def load_last30days_diagnostics(data_root: str | None = None) -> dict:
     unavailable = adapter.get("unavailable_sources") or adapter.get("missing_sources") or {}
     if isinstance(unavailable, dict):
         base["unavailable_sources"].update({str(k): str(v) for k, v in unavailable.items()})
-    scrape_ready = bool(adapter.get("scrapecreators_configured", adapter.get("scrapecreators_ready", base["scrapecreators_configured"])))
-    base["scrapecreators_configured"] = scrape_ready
-    if scrape_ready:
-        for source in ("instagram", "tiktok"):
-            if source not in base["available_sources"]:
-                base["available_sources"].append(source)
-            base["unavailable_sources"].pop(source, None)
-    else:
-        for source in ("instagram", "tiktok"):
-            if source not in base["available_sources"]:
-                base["unavailable_sources"].setdefault(source, "ScrapeCreators key missing")
+    # This workbench intentionally keeps direct Instagram/TikTok collection out
+    # of last30days. Find KOLs owns those routes through OpenCLI/public web.
+    base["available_sources"] = [
+        source
+        for source in base["available_sources"]
+        if str(source).casefold() not in {"instagram", "tiktok"}
+    ]
+    base["unavailable_sources"]["instagram"] = "Handled by Find KOLs via OpenCLI/public web"
+    base["unavailable_sources"]["tiktok"] = "Handled by Find KOLs via public web"
     if isinstance(adapter.get("summary"), dict):
         base["summary"] = {**base["summary"], **adapter["summary"]}
     return base
@@ -1728,6 +1721,8 @@ def execute_team_quick_search(
     max_queries: int = 6,
     simulate: bool = False,
     targeting: dict | None = None,
+    use_opencli_instagram: bool = False,
+    use_ego_browser_fallback: bool = False,
     search_time_budget_sec: float = 45.0,
     progress_callback=None,
 ) -> dict:
@@ -1745,9 +1740,29 @@ def execute_team_quick_search(
         simulate=simulate,
         persist_candidates=not simulate,
         targeting=targeting,
+        use_opencli_instagram=use_opencli_instagram,
+        use_ego_browser_fallback=use_ego_browser_fallback,
         search_time_budget_sec=search_time_budget_sec,
         progress_callback=progress_callback,
     ).to_dict()
+
+
+def instagram_opencli_installed() -> bool:
+    """Return whether the optional local OpenCLI executable is available."""
+    from influencer_marketing_system.layer1_collection.sources.instagram_opencli import (
+        InstagramOpenCLISource,
+    )
+
+    return InstagramOpenCLISource.is_installed()
+
+
+def ego_browser_installed() -> bool:
+    """Return whether the optional EgoLite browser CLI is available."""
+    from influencer_marketing_system.layer1_collection.sources.ego_browser_kol_discovery import (
+        EgoBrowserKOLDiscoverySource,
+    )
+
+    return EgoBrowserKOLDiscoverySource.is_installed()
 
 
 def load_recent_search_runs(limit: int = 10) -> list[dict]:
@@ -2322,6 +2337,17 @@ _WORKFLOW_PAGE_TO_LEGACY = {
 }
 
 
+def _selected_dataframe_rows(event) -> list[int]:
+    """Read Streamlit dataframe selections across runtime and AppTest shapes."""
+    selection = getattr(event, "selection", None)
+    if selection is None and isinstance(event, dict):
+        selection = event.get("selection", {})
+    rows = getattr(selection, "rows", None)
+    if rows is None and isinstance(selection, dict):
+        rows = selection.get("rows", [])
+    return [int(index) for index in (rows or [])]
+
+
 def select_workflow_page() -> str:
     """Return a task-oriented page while retaining collapsed legacy deep links."""
     with st.sidebar.expander("Direct page access", expanded=False):
@@ -2342,13 +2368,12 @@ def select_workflow_page() -> str:
     if len(pages) == 1:
         selected = pages[0]
     else:
-        selected = st.segmented_control(
+        selected = st.radio(
             "View",
             pages,
-            default=pages[0],
-            required=True,
+            index=0,
             key=f"workflow_view_{workflow.lower().replace(' ', '_').replace('&', 'and')}",
-            width="stretch",
+            horizontal=True,
         )
     st.caption(f"Workflow: {workflow}" + (f" | Direct page: {legacy_page}" if legacy_page else ""))
     return legacy_page or _WORKFLOW_PAGE_TO_LEGACY[selected]
@@ -2522,7 +2547,7 @@ def render_social_monitor():
         )
         selected_mentions = [
             monitor_rows[int(candidate_rows[index]["_mention_index"])]
-            for index in candidate_selection.selection.rows
+            for index in _selected_dataframe_rows(candidate_selection)
             if 0 <= index < len(candidate_rows)
         ]
         st.caption(
@@ -2848,6 +2873,37 @@ def render_find_kols():
         with st.expander("Search depth", expanded=False):
             max_queries = st.select_slider("Public search queries", options=[2, 4, 6, 8, 10, 12], value=4)
             st.caption("Live search returns available partial results after a 45-second time limit.")
+            opencli_available = instagram_opencli_installed()
+            use_opencli_login = st.toggle(
+                "Use local Instagram login (OpenCLI)",
+                value=opencli_available,
+                disabled=not opencli_available,
+                help=(
+                    "Only applies when Platform is Instagram. Uses the existing Chrome login "
+                    "session for profile and recent-feed signals. No cookies or credentials "
+                    "are stored by this project."
+                ),
+            )
+            st.caption(
+                "OpenCLI is ready for Instagram; public web remains the fallback."
+                if opencli_available
+                else "OpenCLI is not installed; Instagram runs will use public web only."
+            )
+            ego_available = ego_browser_installed()
+            use_ego_browser = st.toggle(
+                "Use EgoLite browser fallback",
+                value=ego_available and platform_label in {"Instagram", "TikTok"},
+                disabled=not ego_available or platform_label == "YouTube",
+                help=(
+                    "When normal public sources return too few profiles, use an isolated real-browser "
+                    "session. Login state stays inside EgoLite and is never stored by this project."
+                ),
+            )
+            st.caption(
+                "EgoLite will run only after public discovery is insufficient."
+                if ego_available
+                else "EgoLite is optional and is not installed on this computer."
+            )
         with st.expander("Target profile", expanded=False):
             t1, t2, t3 = st.columns(3)
             with t1:
@@ -2925,6 +2981,14 @@ def render_find_kols():
                 max_results=int(max_results),
                 max_queries=int(max_queries),
                 simulate=run_demo,
+                use_opencli_instagram=(
+                    bool(use_opencli_login) and platform_label == "Instagram" and not run_demo
+                ),
+                use_ego_browser_fallback=(
+                    bool(use_ego_browser)
+                    and platform_label in {"Instagram", "TikTok"}
+                    and not run_demo
+                ),
                 search_time_budget_sec=45.0,
                 progress_callback=update_search_progress,
                 targeting={
@@ -2996,7 +3060,20 @@ def render_find_kols():
     target_matches = sum(
         1 for row in rows if row.get("target_match_status") in {"matched", "partial_match"}
     )
-    mode_label = "Demo" if is_demo else "Cache" if result.get("from_cache") else "Public web"
+    source_mode = str(result.get("source_mode") or "")
+    mode_label = (
+        "Demo"
+        if is_demo
+        else "OpenCLI + public web cache"
+        if result.get("from_cache") and "agent_reach_opencli" in source_mode
+        else "Cache"
+        if result.get("from_cache")
+        else "OpenCLI + public web"
+        if "agent_reach_opencli" in source_mode
+        else "Public web + EgoLite"
+        if "ego_browser" in source_mode
+        else "Public web"
+    )
     cards = [
         ("Confirmed KOLs", str(len(rows)), "Individual creator evidence found"),
         (
@@ -3015,6 +3092,16 @@ def render_find_kols():
         f"Source: {mode_label} · Content evidence: {evidence_count}/{len(rows)} · "
         f"Run: {run_label or 'not recorded'} · No paid API required"
     )
+    if "agent_reach_opencli" in source_mode:
+        st.caption(
+            "Instagram login stays in the local Chrome/OpenCLI session. "
+            "Recent-feed rows without canonical URLs are signals only, not content evidence."
+        )
+    if "ego_browser" in source_mode:
+        st.caption(
+            "EgoLite fallback used an isolated real-browser session. Browser-derived profiles remain "
+            "public-evidence candidates and require the same identity review."
+        )
 
     if is_demo:
         st.warning("Simulation only: all accounts are synthetic and were not added to the candidate pool.")
@@ -3049,7 +3136,7 @@ def render_find_kols():
         )
 
     if rows:
-        frame = pd.DataFrame(rows)
+        frame = _rows_to_df(rows)
         targeting_columns = (
             [
                 "target_match_status",
@@ -3117,7 +3204,7 @@ def render_find_kols():
                 "These profiles matched the topic but lack enough public evidence to confirm "
                 "that they are individual creators. They are not included in the KOL export."
             )
-            review_frame = pd.DataFrame(review_rows)
+            review_frame = _rows_to_df(review_rows)
             review_columns = [
                 "name",
                 "handle",
@@ -3145,7 +3232,7 @@ def render_find_kols():
     if excluded_rows:
         with st.expander(f"Filtered non-KOL accounts ({len(excluded_rows)})", expanded=False):
             st.caption("These rows remain visible for audit and can be routed to channel, PR or brand monitoring workflows.")
-            excluded_frame = pd.DataFrame(excluded_rows)
+            excluded_frame = _rows_to_df(excluded_rows)
             excluded_columns = [
                 "name",
                 "handle",
@@ -3318,13 +3405,11 @@ def render_discover_new_kols():
         df = pd.DataFrame(rows)
         filter_col, source_col = st.columns(2)
         with filter_col:
-            review_states = st.segmented_control(
+            review_states = st.multiselect(
                 "Review status",
                 ["Pending", "Needs evidence", "Approved", "Rejected"],
                 default=["Pending", "Needs evidence", "Approved", "Rejected"],
-                selection_mode="multi",
                 key="discovery_review_status_filter",
-                width="stretch",
             )
         source_options = sorted([s for s in df["candidate_source"].dropna().unique() if s])
         with source_col:
@@ -3361,7 +3446,7 @@ def render_discover_new_kols():
                 "confidence": st.column_config.NumberColumn("置信度", format="%.2f"),
             },
         )
-        selected_indices = list(selection.selection.rows)
+        selected_indices = _selected_dataframe_rows(selection)
         selected_records = [
             review_frame.iloc[index].to_dict()
             for index in selected_indices
@@ -3373,13 +3458,12 @@ def render_discover_new_kols():
             if row.get("creator_id")
             and row.get("review_status") != "Approved"
         ]
-        decision_label = st.segmented_control(
+        decision_label = st.radio(
             "Review decision",
             ["Approve", "Needs evidence", "Reject"],
-            default="Approve",
-            required=True,
+            index=0,
             key="discovery_review_decision",
-            width="stretch",
+            horizontal=True,
         )
         reason = st.text_input(
             "Review reason",
@@ -3925,12 +4009,11 @@ def render_similar_creators():
         "Use a submitted creator or an evidence-backed quality-pool member to discover new KOL candidates.",
         "Seed discovery",
     )
-    mode = st.segmented_control(
+    mode = st.radio(
         "Discovery mode",
         ["KOL link", "Quality pool", "Compare current pool"],
-        default="KOL link",
-        required=True,
-        width="stretch",
+        index=0,
+        horizontal=True,
     )
     if mode == "KOL link":
         _render_external_seed_search()

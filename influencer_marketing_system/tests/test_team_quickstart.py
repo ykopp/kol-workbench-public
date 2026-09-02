@@ -7,12 +7,19 @@ from pathlib import Path
 import pytest
 
 from influencer_marketing_system.scripts.team_quickstart import (
+    build_ego_browser_queries,
     build_team_search_queries,
     run_team_quick_search,
 )
 from influencer_marketing_system.scripts import team_quickstart as team_quickstart_module
 from influencer_marketing_system.layer1_collection.sources.instagram_free_enrichment import (
     InstagramFreeEnrichmentSource,
+)
+from influencer_marketing_system.layer1_collection.sources.ego_browser_kol_discovery import (
+    EgoBrowserKOLDiscoverySource,
+)
+from influencer_marketing_system.layer1_collection.sources.instagram_opencli import (
+    InstagramOpenCLISource,
 )
 from influencer_marketing_system.layer1_collection.sources.live_web_kol_discovery import (
     LiveWebKOLDiscoverySource,
@@ -88,8 +95,31 @@ def test_team_query_builder_uses_only_requested_topics_and_budget():
     assert all("instagram.com" in query for query in queries)
     assert any("cargo bike" in query for query in queries)
     assert any("family cycling" in query for query in queries)
-    assert any('"USA" OR "Canada"' in query for query in queries)
+    assert all('"USA" OR "Canada"' in query for query in queries)
     assert not any("Lumos helmet" in query for query in queries)
+
+
+def test_ego_browser_queries_relax_boolean_syntax_but_keep_topic_and_market():
+    queries = build_ego_browser_queries(
+        "instagram",
+        "United States",
+        "urban cycling safety creator",
+        max_queries=2,
+    )
+
+    assert queries[0] == "site:instagram.com urban cycling creator USA"
+    assert all('"' not in query and "(" not in query for query in queries)
+
+
+def test_single_topic_search_queries_are_unique():
+    queries = build_team_search_queries(
+        "instagram",
+        "United States",
+        "urban cycling",
+        max_queries=4,
+    )
+
+    assert len(queries) == len(set(queries))
 
 
 def test_youtube_query_builder_uses_native_search_terms_and_market():
@@ -696,3 +726,181 @@ def test_successful_live_search_is_cached_and_reused(tmp_path, monkeypatch):
     assert len(first.rows) == 1
     assert second.from_cache is True
     assert second.rows[0]["handle"] == "cachedcreator"
+
+
+def test_instagram_opencli_profile_enrichment_survives_search_endpoint_failure(
+    tmp_path,
+    monkeypatch,
+):
+    def public_result(self, **kwargs):
+        profile = CreatorProfile(
+            creator_id="instagram_commuterjane",
+            name="@commuterjane",
+            handle="commuterjane",
+            platform="instagram",
+            profile_url="https://www.instagram.com/commuterjane",
+            market="Needs Review",
+            content_categories=["urban cycling"],
+            confidence=0.64,
+            account_type="creator",
+            account_type_confidence=0.82,
+            account_type_reason="explicit creator identity",
+            kol_eligibility="eligible",
+            source="public_web",
+        )
+        self.last_evidence_links = {
+            profile.creator_id: ["https://www.instagram.com/commuterjane"]
+        }
+        self.last_excluded_profiles = []
+        self.last_query_diagnostics = [
+            {"index": 1, "query": kwargs["queries"][0], "status": "ok"}
+        ]
+        self.last_budget_exhausted = False
+        return [profile]
+
+    def opencli_search(self, **kwargs):
+        self.last_summary = {
+            "provider": "instagram_agent_reach_opencli",
+            "status": "error",
+            "query_diagnostics": [
+                {
+                    "query": "urban cycling",
+                    "status": "error",
+                    "error_code": "schema_drift_or_login_response",
+                }
+            ],
+        }
+        return [], {}
+
+    def opencli_enrich(self, profiles, **kwargs):
+        rows = list(profiles)
+        rows[0].followers = 18000
+        rows[0].source += "+instagram_agent_reach_opencli"
+        rows[0].confidence = 0.82
+        self.last_summary["profile_enrichment"] = {
+            "attempted": 1,
+            "enriched": 1,
+            "recent_signals_are_content_evidence": False,
+        }
+        return rows
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", public_result)
+    monkeypatch.setattr(InstagramOpenCLISource, "is_installed", staticmethod(lambda: True))
+    monkeypatch.setattr(InstagramOpenCLISource, "discover_profiles", opencli_search)
+    monkeypatch.setattr(InstagramOpenCLISource, "enrich_profiles", opencli_enrich)
+
+    def no_public_enrichment(self, profiles):
+        self.last_summary = {"attempted": 0, "enriched": 0}
+        return list(profiles)
+
+    monkeypatch.setattr(
+        InstagramFreeEnrichmentSource,
+        "enrich_profiles_public",
+        no_public_enrichment,
+    )
+
+    data_root = tmp_path / "data"
+    result = run_team_quick_search(
+        platform="instagram",
+        market="North America",
+        topic="urban cycling",
+        max_results=5,
+        max_queries=2,
+        data_root=data_root,
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+        use_opencli_instagram=True,
+    )
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    record = SearchRunStore(data_root).get_run(result.run_id)
+
+    assert len(result.rows) == 1
+    assert result.rows[0]["followers"] == 18000
+    assert result.rows[0]["evidence_type"] == "profile_only"
+    assert result.source_mode == "agent_reach_opencli+free_public_web"
+    assert record["status"] == "partial"
+    assert diagnostics["diagnostics"]["instagram_opencli"]["status"] == "error"
+    assert any("public web fallback" in warning for warning in result.warnings)
+
+
+def test_insufficient_public_results_use_ego_browser_fallback(tmp_path, monkeypatch):
+    browser_calls = []
+
+    def no_public_results(self, **kwargs):
+        self.last_evidence_links = {}
+        self.last_excluded_profiles = []
+        self.last_query_diagnostics = [
+            {
+                "index": 1,
+                "query": kwargs["queries"][0],
+                "status": "no_results",
+                "search_result_count": 0,
+                "candidate_key_count": 0,
+            }
+        ]
+        self.last_budget_exhausted = False
+        return []
+
+    def browser_results(self, **kwargs):
+        browser_calls.append(kwargs)
+        profile = CreatorProfile(
+            creator_id="instagram_cityfallback",
+            name="City Fallback",
+            handle="cityfallback",
+            platform="instagram",
+            profile_url="https://www.instagram.com/cityfallback/",
+            bio="Independent urban cycling creator",
+            content_categories=["urban cycling"],
+            confidence=0.64,
+            account_type="creator",
+            account_type_confidence=0.82,
+            account_type_reason="explicit creator identity",
+            kol_eligibility="eligible",
+            source="ego_browser_google",
+        )
+        self.last_summary = {
+            "provider": "ego_browser_google",
+            "status": "ok",
+            "candidate_count": 1,
+        }
+        self.last_query_diagnostics = [
+            {"index": 1, "query": kwargs["queries"][0], "status": "ok"}
+        ]
+        self.last_evidence_links = {
+            profile.creator_id: ["https://www.instagram.com/cityfallback/"]
+        }
+        self.last_excluded_profiles = []
+        return [profile]
+
+    def no_enrichment(self, profiles):
+        self.last_summary = {"attempted": 0, "enriched": 0}
+        return list(profiles)
+
+    monkeypatch.setattr(LiveWebKOLDiscoverySource, "discover_profiles", no_public_results)
+    monkeypatch.setattr(EgoBrowserKOLDiscoverySource, "is_installed", staticmethod(lambda: True))
+    monkeypatch.setattr(EgoBrowserKOLDiscoverySource, "discover_profiles", browser_results)
+    monkeypatch.setattr(
+        InstagramFreeEnrichmentSource,
+        "enrich_profiles_public",
+        no_enrichment,
+    )
+
+    result = run_team_quick_search(
+        platform="instagram",
+        market="North America",
+        topic="urban cycling",
+        max_results=10,
+        max_queries=2,
+        data_root=tmp_path / "data",
+        output_dir=tmp_path / "exports",
+        persist_candidates=False,
+        cache_hours=0,
+        use_ego_browser_fallback=True,
+    )
+
+    assert [row["handle"] for row in result.rows] == ["cityfallback"]
+    assert "ego_browser" in result.source_mode
+    assert browser_calls[0]["queries"][0] == "site:instagram.com urban cycling creator USA Canada"
+    diagnostics = json.loads(Path(result.diagnostics_path).read_text(encoding="utf-8"))
+    assert diagnostics["diagnostics"]["ego_browser"]["status"] == "ok"

@@ -63,6 +63,8 @@ _BRAND_PHRASES = (
     "manufacturer",
     "product company",
     "brand channel",
+    "creator program",
+    "ambassador program",
 )
 
 _MEDIA_PHRASES = (
@@ -92,6 +94,8 @@ _CREATOR_PHRASES = (
     "content creator",
     "cycling creator",
     "bike creator",
+    "motorbike creator",
+    "motorbikes creator",
     "independent creator",
     "independent reviewer",
     "product reviewer",
@@ -137,6 +141,11 @@ _BUSINESS_NAME_PATTERN = re.compile(
 
 _ORGANIZATION_NAME_PATTERN = re.compile(
     r"(?:^|\b)(?:foundation|association|federation|nonprofit|non-profit)\s*$",
+    flags=re.I,
+)
+
+_PRODUCT_ACCOUNT_NAME_PATTERN = re.compile(
+    r"(?:^|\b)(?:helmet|helmets|cycling gear)\s*$",
     flags=re.I,
 )
 
@@ -228,14 +237,21 @@ def classify_account(
     if _ORGANIZATION_NAME_PATTERN.search(name.strip()):
         scores["organization"] += 5
         signals["organization"].append("organization-style account name")
+    if _PRODUCT_ACCOUNT_NAME_PATTERN.search(name.strip()):
+        scores["brand"] += 5
+        signals["brand"].append("product-style account name")
     if allow_person_name and _looks_like_person_name(name):
         scores["creator"] += 3
         signals["creator"].append("person-style public display name")
 
-    if re.search(r"\b(review|reviewed|test|tested|unboxing|how to|tutorial)\b", text):
+    if re.search(r"\b(reviews?|reviewed|tests?|tested|unboxing|how to|tutorial)\b", text):
         scores["creator"] += 3
         signals["creator"].append("creator-style content")
-    if not signals["creator"] and re.search(r"\bcreator\b", text):
+    if not signals["creator"] and re.search(
+        r"\b(?:independent|content|cycling|bike|travel|fitness)\s+creator\b|"
+        r"\bcreator\s+(?:based|sharing|reviewing|who)\b",
+        text,
+    ):
         scores["creator"] += 3
         signals["creator"].append("explicit creator identity")
     if re.search(

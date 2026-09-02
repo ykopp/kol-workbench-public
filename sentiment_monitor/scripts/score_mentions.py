@@ -60,7 +60,7 @@ MEDIA_SOURCE_DOMAINS = [
     "theverge", "engadget", "gizmodo", "wired", "techcrunch", "ebike-mtb",
 ]
 
-LUMOS_IDENTIFIERS = ("lumos", "nyxel", "kickstart", "firefly")
+LUMOS_IDENTIFIERS = ("lumos", "nyxel", "kickstart", "firefly", "snapix")
 TRACKING_QUERY_PARAMS = {"fbclid", "gclid", "msclkid", "mc_cid", "mc_eid"}
 
 
@@ -471,11 +471,13 @@ def deduplicate(mentions):
 
 # ── Full Scoring Pipeline ─────────────────────────────────
 
-def load_all_raw_mentions(base_dir):
-    """Load all raw mention files."""
+def load_all_raw_mentions(base_dir, run_id=None):
+    """Load raw mentions, optionally restricted to one collection run."""
     raw_dir = base_dir / "data" / "raw"
     all_mentions = []
-    for pattern in ["*_reddit*.jsonl", "*_youtube*.jsonl", "*_web*.jsonl"]:
+    prefix = f"{run_id}_" if run_id else "*_"
+    for suffix in ["reddit*.jsonl", "youtube*.jsonl", "web*.jsonl"]:
+        pattern = f"{prefix}{suffix}"
         for f in sorted(raw_dir.glob(pattern)):
             all_mentions.extend(load_jsonl(f))
     return all_mentions
@@ -517,9 +519,10 @@ def filter_mentions_by_window(mentions, days=None, now=None):
 def score_and_save(base_dir, days=None, now=None, run_id=None):
     """Load, dedup, classify, score, save processed mentions."""
     load_env(base_dir)
+    requested_run_id = run_id
     run_id = run_id or make_run_id()
 
-    all_mentions = load_all_raw_mentions(base_dir)
+    all_mentions = load_all_raw_mentions(base_dir, run_id=requested_run_id)
     windowed_mentions, window_quality = filter_mentions_by_window(all_mentions, days=days, now=now)
     print(f"[Scoring] Loaded {len(all_mentions)} raw mentions; {len(windowed_mentions)} in window")
 
